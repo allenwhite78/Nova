@@ -1,0 +1,6 @@
+Welcome to NOVA.
+
+You are reading a file from a RAM cell: a sealed, checksummed bundle the
+bootloader placed in memory next to the kernel. No disk was involved.
+
+Think big. Build small. Measure everything. Keep evolving.

@@ -1,0 +1,24 @@
+[package]
+name = "nova-kernel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "NOVA OS kernel"
+
+[[bin]]
+name = "nova-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+# Deliberately none. Every line of NOVA's core is ours to audit.
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = 1
+codegen-units = 1

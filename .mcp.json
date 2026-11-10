@@ -1,0 +1,11 @@
+{
+    "mcpServers": {
+        "nova": {
+            "type": "stdio",
+            "command": "python3",
+            "args": [
+                "tools/nova_mcp.py"
+            ]
+        }
+    }
+}

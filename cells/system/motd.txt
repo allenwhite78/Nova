@@ -1,0 +1,2 @@
+NOVA 0.1 - Milestone 1 (Core). The kernel boots from RAM, owns the CPU,
+handles interrupts, manages memory and paints its own screen.

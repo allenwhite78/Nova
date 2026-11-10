@@ -1,0 +1,7 @@
+# The system cell: the first piece of software NOVA loads into RAM.
+# In Milestone 1 a cell carries data only. Later milestones add WebAssembly
+# code, a capability manifest and a signature (see docs/ARCHITECTURE.md).
+name = "system"
+version = "0.1.0"
+kind = "data"
+capabilities = []
