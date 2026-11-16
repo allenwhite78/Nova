@@ -31,6 +31,11 @@ impl Uart {
         true
     }
 
+    /// Raise an interrupt when a byte arrives, so the CPU can sleep instead of polling.
+    pub fn enable_rx_interrupt(&self) {
+        unsafe { outb(self.base + 1, 0x01) };
+    }
+
     pub fn write_byte(&self, byte: u8) {
         unsafe {
             let mut spins = 0u32;
@@ -42,6 +47,10 @@ impl Uart {
             }
             outb(self.base, byte);
         }
+    }
+
+    pub fn has_data(&self) -> bool {
+        unsafe { inb(self.base + 5) & 1 != 0 }
     }
 
     pub fn read_byte(&self) -> Option<u8> {

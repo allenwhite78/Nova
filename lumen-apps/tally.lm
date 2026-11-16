@@ -1,0 +1,23 @@
+# Tally: 'keep' state survives restarts (it lives in the NOVA store, in this app's own space).
+app "Tally" needs window, store
+
+keep total = 0
+keep label = "Cups of tea"
+state session = 0
+
+view {
+  title label
+  display "{total}"
+  row {
+    accent "+1" { total = total + 1
+                  session = session + 1 }
+    button "-1" { total = max(0, total - 1) }
+    button "Reset" { total = 0 }
+  }
+  row {
+    button "Tea" { label = "Cups of tea" }
+    button "Water" { label = "Glasses of water" }
+    button "Steps" { label = "Flights of stairs" }
+  }
+  status "{session} this session · kept across restarts"
+}

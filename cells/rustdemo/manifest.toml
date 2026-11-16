@@ -1,0 +1,8 @@
+# An unmodified std Rust program compiled for WASI (wasm32-wasip1).
+# HashMap seeds itself from random_get; println! goes to the log.
+name = "rustdemo"
+title = "Rust demo"
+version = "0.1.0"
+kind = "app"
+entry = "app.wasm"
+capabilities = ["log", "random", "clock"]

@@ -1,0 +1,9 @@
+# The same module and workload (run benchinterp 10), on the interpreter, for comparison.
+name = "benchinterp"
+title = "Wasm benchmark (interpreted)"
+version = "0.1.0"
+kind = "app"
+entry = "app.wasm"
+capabilities = ["log"]
+fuel = 500000000
+engine = "interpreter"

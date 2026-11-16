@@ -1,0 +1,8 @@
+# NOVA's SATA driver (AHCI), sandboxed: one controller, DMA only into its own buffers
+# (IOMMU), MSI interrupts routed by the kernel, restarted and replayed like every disk driver.
+name = "ahcidrv"
+title = "SATA driver (AHCI)"
+version = "0.1.0"
+kind = "driver"
+entry = "app.elf"
+capabilities = ["clock", "device"]

@@ -1,0 +1,6 @@
+# hello: a well-behaved app. The kernel grants exactly these capabilities.
+name = "hello"
+version = "0.1.0"
+kind = "app"
+entry = "app.elf"
+capabilities = ["log", "clock", "random", "notify"]

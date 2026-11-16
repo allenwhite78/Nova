@@ -1,0 +1,12 @@
+# Hostile terminal program (ADR-0024): tries to type into its own terminal (TIOCSTI), to hand
+# the terminal to another process group, escape-sequence bombs (huge numbers, a 100 KB title,
+# a title report, 5,000 cursor-report requests, a window resize), then a 3-second busy loop
+# that must not freeze the desktop; ^C ends it.
+name = "lxtty-hostile"
+title = "Hostile terminal program"
+version = "1.0"
+abi = "linux"
+entry = "app.elf"
+terminal = "yes"
+args = "hostile"
+capabilities = []

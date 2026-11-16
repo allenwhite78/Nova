@@ -1,0 +1,10 @@
+# Ubuntu's own /usr/bin/head (GNU coreutils, dynamically linked against glibc), copied from the
+# build machine by `make linux-apps` and run unmodified through NOVA's Linux personality
+# (ADR-0021). A test fixture, not part of NOVA (GPL-3.0; not redistributed).
+name = "ubuntu-head"
+title = "Ubuntu head"
+version = "host"
+abi = "linux"
+entry = "app.elf"
+args = "-n 5 /cell/data.txt"
+capabilities = []

@@ -1,0 +1,31 @@
+# Typer: reading keys with 'on char', editing text, and a field.
+app "Typer" needs window, notify
+
+state line = ""
+state sent = 0
+
+view {
+  title "Typer"
+  field line
+  text "{len(line)} characters"
+  row {
+    accent "Send" {
+      if len(line) > 0 {
+        notify "You wrote: {line}"
+        sent = sent + 1
+        line = ""
+      }
+    }
+    button "Clear" { line = "" }
+  }
+  status "Type, then Enter to send · {sent} sent"
+}
+
+on char c { if len(line) < 60 { line = line + c } }
+on key "enter" {
+  if len(line) > 0 {
+    notify "You wrote: {line}"
+    sent = sent + 1
+    line = ""
+  }
+}

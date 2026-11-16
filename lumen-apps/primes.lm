@@ -1,0 +1,31 @@
+# A program that runs once and prints: functions, loops, recursion.
+app "Primes" needs log
+
+fn is_prime(n) -> bool {
+  if n < 2 { return false }
+  let d = 2
+  while d * d <= n {
+    if n % d == 0 { return false }
+    d = d + 1
+  }
+  return true
+}
+
+fn fib(n) {
+  if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+
+main {
+  let count = 0
+  let line = ""
+  for n in 1..60 {
+    if is_prime(n) {
+      count = count + 1
+      line = line + " " + str(n)
+    }
+  }
+  print "primes below 60:" + line
+  print "that is {count} primes; fib(20) = {fib(20)}"
+  print "text: {len("Lumen on NOVA")} characters, {true and not false}, {min(3, -4)} {abs(-12)}"
+}

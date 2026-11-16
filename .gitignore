@@ -2,3 +2,18 @@
 /kernel/target/
 __pycache__/
 *.pyc
+/apps/target/
+/tools/novacell/target/
+# Signing keys must never be committed (they live in ~/.config/nova/keys).
+*.key
+wasm-apps/target/
+wasm-apps/fifteen/target/
+tools/wasmcheck/target/
+tools/lumen/target/
+tools/fscheck/target/
+tools/fmtcheck/target/
+tools/vtcheck/target/
+# Node.js (109 MB, over GitHub's file limit): `make linux-apps` makes it from the host's node.
+/linux-apps/prebuilt/node
+# The throw-away TLS test fixture is public on purpose (tests/tls/README.md).
+!tests/tls/server.key

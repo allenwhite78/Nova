@@ -1,0 +1,8 @@
+# NOVA's NVMe SSD driver, sandboxed: one SSD, DMA only into its own buffers (IOMMU),
+# MSI-X interrupts routed by the kernel, restarted and replayed like every disk driver.
+name = "nvmedrv"
+title = "SSD driver (NVMe)"
+version = "0.1.0"
+kind = "driver"
+entry = "app.elf"
+capabilities = ["clock", "device"]

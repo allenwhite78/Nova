@@ -1,0 +1,10 @@
+# Reads Windows, Linux and Mac file systems for the rest of NOVA. It may read the one
+# partition the kernel grants for each run (never write: no such call exists) and hand
+# back one result. Disk contents are hostile input, so this parsing happens here, in
+# ring 3, rather than in the kernel.
+name = "fsread"
+title = "File system reader"
+version = "0.1.0"
+kind = "tool"
+entry = "app.elf"
+capabilities = ["emit", "volume"]

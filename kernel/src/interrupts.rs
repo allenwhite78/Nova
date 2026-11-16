@@ -12,7 +12,7 @@ use crate::arch::{inb, io_wait, outb};
 use crate::gdt::KERNEL_CS;
 use crate::sync::Fixed;
 
-pub const VECTORS: usize = 48;
+pub const VECTORS: usize = 64;
 pub const IRQ_BASE: u8 = 32;
 pub const TIMER_HZ: u64 = 1000;
 
@@ -34,7 +34,7 @@ nova_isr_\vec:
 .endm
 
 .section .text
-.irp v, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+.irp v, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
     TRAP_NOERR \v
 .endr
 .irp v, 8,10,11,12,13,14,17,21,29,30
@@ -82,7 +82,7 @@ nova_isr_common:
 .balign 8
 .global nova_isr_table
 nova_isr_table:
-.irp v, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+.irp v, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
     .quad nova_isr_\v
 .endr
 .section .text
@@ -146,34 +146,50 @@ struct Pointer {
 pub static EXCEPTIONS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 pub static IRQS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 pub static SPURIOUS: AtomicU64 = AtomicU64::new(0);
+pub static USER_FAULTS: AtomicU64 = AtomicU64::new(0);
 
 pub fn ticks() -> u64 {
     IRQS[0].load(Ordering::Relaxed)
 }
 
-/// Single-producer (IRQ1) / single-consumer (main loop) scancode queue.
-const KQ: usize = 64;
-static KBD_QUEUE: [AtomicU8; KQ] = [const { AtomicU8::new(0) }; KQ];
-static KBD_HEAD: AtomicUsize = AtomicUsize::new(0);
-static KBD_TAIL: AtomicUsize = AtomicUsize::new(0);
-
-pub fn pop_scancode() -> Option<u8> {
-    let tail = KBD_TAIL.load(Ordering::Relaxed);
-    if tail == KBD_HEAD.load(Ordering::Acquire) {
-        return None;
-    }
-    let sc = KBD_QUEUE[tail % KQ].load(Ordering::Relaxed);
-    KBD_TAIL.store(tail.wrapping_add(1), Ordering::Release);
-    Some(sc)
+/// Single-producer (an IRQ) / single-consumer (the main loop) byte queue.
+pub struct ByteQueue {
+    buf: [AtomicU8; 256],
+    head: AtomicUsize,
+    tail: AtomicUsize,
 }
 
-fn push_scancode(sc: u8) {
-    let head = KBD_HEAD.load(Ordering::Relaxed);
-    if head.wrapping_sub(KBD_TAIL.load(Ordering::Acquire)) >= KQ {
-        return; // full: drop rather than block in an interrupt
+impl ByteQueue {
+    const fn new() -> Self {
+        Self { buf: [const { AtomicU8::new(0) }; 256], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
     }
-    KBD_QUEUE[head % KQ].store(sc, Ordering::Relaxed);
-    KBD_HEAD.store(head.wrapping_add(1), Ordering::Release);
+    fn push(&self, b: u8) {
+        let head = self.head.load(Ordering::Relaxed);
+        if head.wrapping_sub(self.tail.load(Ordering::Acquire)) >= 256 {
+            return; // full: drop rather than block in an interrupt
+        }
+        self.buf[head % 256].store(b, Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+    pub fn has_data(&self) -> bool {
+        self.tail.load(Ordering::Relaxed) != self.head.load(Ordering::Acquire)
+    }
+    pub fn pop(&self) -> Option<u8> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        let b = self.buf[tail % 256].load(Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(b)
+    }
+}
+
+pub static KEYBOARD: ByteQueue = ByteQueue::new();
+pub static MOUSE: ByteQueue = ByteQueue::new();
+
+pub fn pop_scancode() -> Option<u8> {
+    KEYBOARD.pop()
 }
 
 // ---- setup ----------------------------------------------------------------
@@ -217,8 +233,8 @@ pub fn init_pic() {
         io_wait();
         outb(0xA1, 0x01);
         io_wait();
-        outb(0x21, !0b0000_0111); // IRQ0 timer, IRQ1 keyboard, IRQ2 cascade
-        outb(0xA1, 0xFF);
+        outb(0x21, !0b0000_1111); // IRQ0 timer, IRQ1 keyboard, IRQ2 cascade, IRQ3 agent port (COM2)
+        outb(0xA1, !0b0001_0000); // IRQ12 mouse
     }
 }
 
@@ -254,7 +270,21 @@ fn pic_in_service(slave: bool) -> u8 {
 #[no_mangle]
 extern "C" fn nova_trap(frame: &mut TrapFrame) {
     let vector = frame.vector as usize;
+    let from_user = frame.cs & 3 == 3;
+    if vector == 14 && from_user && crate::task::demand_page(crate::arch::read_cr2(), frame.error) {
+        return; // memory it had reserved: now there, run on
+    }
+    if vector < 32 && from_user {
+        // A user program faulted: end that program, never the kernel.
+        USER_FAULTS.fetch_add(1, Ordering::Relaxed);
+        crate::task::user_exception(frame);
+    }
     if vector < 32 {
+        // An expected fault from a protection probe: resume at the probe's fixup.
+        if let Some(rip) = crate::probe::fixup(frame.rip, frame.vector, frame.error) {
+            frame.rip = rip;
+            return;
+        }
         EXCEPTIONS[vector].fetch_add(1, Ordering::Relaxed);
         if vector == 3 {
             return; // breakpoint: recorded, execution resumes after `int3`
@@ -262,6 +292,15 @@ extern "C" fn nova_trap(frame: &mut TrapFrame) {
         crate::fatal_exception(frame);
     }
 
+    // Local APIC vectors (tickless timer and its spurious vector).
+    if vector >= 48 {
+        crate::devices::irq_fired(vector as u8); // driver cells' devices (MSI-X)
+        crate::timer::interrupt(vector as u8);
+        if vector == crate::timer::VECTOR as usize {
+            crate::task::timer_fired(from_user, frame); // watchdog: may end the task and not return
+        }
+        return;
+    }
     let irq = (vector - IRQ_BASE as usize) as u8;
     // Spurious IRQ7/IRQ15: the PIC raised and withdrew the line. No EOI for the phantom.
     if irq == 7 && pic_in_service(false) & 0x80 == 0 {
@@ -276,9 +315,26 @@ extern "C" fn nova_trap(frame: &mut TrapFrame) {
 
     IRQS[irq as usize].fetch_add(1, Ordering::Relaxed);
     if irq == 1 {
-        push_scancode(unsafe { inb(0x60) });
+        KEYBOARD.push(unsafe { inb(0x60) });
+    }
+    if irq == 12 {
+        MOUSE.push(unsafe { inb(0x60) });
     }
     eoi(irq);
+    if irq == 0 {
+        crate::timer::pit_fired();
+    }
+    if irq == 0 && crate::timer::tickless() {
+        crate::task::timer_fired(from_user, frame); // PIT one-shot fallback
+    } else if irq == 0 && from_user {
+        crate::task::user_tick(); // periodic tick (before tickless starts)
+    }
+}
+
+/// Run `vector` on interrupt-stack-table slot `ist` (a known-good stack), for
+/// events that can arrive at any instant, including mid-transition to ring 3.
+pub fn set_ist(vector: usize, ist: u8) {
+    unsafe { (*IDT.get())[vector].ist = ist };
 }
 
 pub fn exception_name(v: u64) -> &'static str {
@@ -304,5 +360,15 @@ pub fn exception_name(v: u64) -> &'static str {
         20 => "virtualisation",
         21 => "control protection",
         _ => "reserved",
+    }
+}
+
+/// Mask (true) or unmask (false) a legacy PIC line.
+pub fn pic_mask(irq: u8, masked: bool) {
+    unsafe {
+        let port = if irq < 8 { 0x21 } else { 0xA1 };
+        let bit = 1u8 << (irq % 8);
+        let v = inb(port);
+        outb(port, if masked { v | bit } else { v & !bit });
     }
 }

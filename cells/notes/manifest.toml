@@ -1,0 +1,7 @@
+# Notes: a user-space app. Window, clock (for "insert uptime") and notifications.
+name = "notes"
+title = "Notes"
+version = "0.1.0"
+kind = "app"
+entry = "app.elf"
+capabilities = ["window", "clock", "notify"]

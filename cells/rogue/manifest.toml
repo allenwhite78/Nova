@@ -1,0 +1,7 @@
+# rogue: attack suite for the UI protocol and event gate (tests only; not in the launcher).
+name = "rogue"
+title = "Rogue"
+version = "0.1.0"
+kind = "app"
+entry = "app.elf"
+capabilities = ["window"]

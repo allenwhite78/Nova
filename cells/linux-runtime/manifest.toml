@@ -1,0 +1,17 @@
+# The Linux runtime (ADR-0021): GNU C Library 2.39-0ubuntu8.9 (Ubuntu libc6), unmodified: the dynamic
+# loader and shared libraries that dynamically linked Linux programs need. Read-only and
+# signed like every cell; served to Linux programs at /lib/x86_64-linux-gnu/ and /lib64/.
+# Licence: LGPL-2.1-or-later (see COPYRIGHT-glibc); source: the Ubuntu glibc package.
+# Also (ADR-0022): BusyBox 1.36.1 (Ubuntu busybox-static 1:1.36.1-6ubuntu3.1, GPL-2.0,
+# COPYRIGHT-busybox; source: Ubuntu's busybox source package) as bin/busybox, with bin/applets
+# listing its commands, run for /bin/<command>.
+# Also (ADR-0022 N3): OpenSSL 3.0.13-0ubuntu3.16 (libssl3t64: libssl.so.3, libcrypto.so.3;
+# Apache-2.0, COPYRIGHT-openssl), and the Mozilla CA list from Ubuntu's ca-certificates
+# 20260816ubuntu0.24.04.1 (MPL-2.0, COPYRIGHT-ca-certificates): only the public Mozilla roots
+# (/usr/share/ca-certificates/mozilla), never a machine's local or proxy CAs. Served to Linux
+# programs at /etc/ssl/certs/ca-certificates.crt and /usr/lib/ssl/cert.pem.
+name = "linux-runtime"
+title = "Linux runtime (glibc, OpenSSL, CA roots)"
+version = "2.39-0ubuntu8.9"
+kind = "library"
+capabilities = []

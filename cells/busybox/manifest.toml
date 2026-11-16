@@ -1,0 +1,10 @@
+# Ubuntu's BusyBox 1.36.1 (busybox-static, GPL-2.0, not modified; the runtime cell carries the
+# same binary for /bin commands): a shell session running /cell/test.sh (ADR-0022). With
+# `processes` it starts the commands of pipelines as child processes; /tmp is private.
+name = "busybox"
+title = "BusyBox shell"
+version = "1.36.1"
+abi = "linux"
+entry = "app.elf"
+capabilities = ["processes"]
+args = "sh /cell/test.sh"

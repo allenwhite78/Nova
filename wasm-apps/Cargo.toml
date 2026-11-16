@@ -1,0 +1,13 @@
+# WebAssembly programs that run on NOVA unmodified. Built for wasm32-wasip1 (std) or
+# wasm32-unknown-unknown (no_std, NOVA API only). See docs/BUILDING.md.
+[workspace]
+members = ["rustdemo", "wasmtest"]
+exclude = ["fifteen"]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

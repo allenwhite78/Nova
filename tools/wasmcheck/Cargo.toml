@@ -1,0 +1,11 @@
+[package]
+name = "wasmcheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host build of NOVA's WebAssembly runtime, for differential testing against wasmtime"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

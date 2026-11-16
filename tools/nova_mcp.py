@@ -39,7 +39,7 @@ TOOLS = [
     },
     {
         "name": "nova_boot",
-        "description": "Boot NOVA in QEMU under UEFI (headless) and wait until the kernel reports ready. Replaces any running instance. Returns boot timings.",
+        "description": "Boot NOVA in QEMU under UEFI (headless) and wait until the kernel reports ready. A fresh agent key is generated and provisioned for this boot. Replaces any running instance. Returns boot timings.",
         "inputSchema": {
             "type": "object",
             "properties": {"memory_mb": {"type": "integer", "default": 512, "description": "Guest RAM in MiB"}},
@@ -52,7 +52,7 @@ TOOLS = [
     },
     {
         "name": "nova_command",
-        "description": "Send one command to NOVA's agent port and return its JSON reply. Commands: help, ping, info, mem, trace, irq, log [n], cells, cat <cell/file>, notify <text>, theme dark|light|toggle, selftest, reboot. Use `help` to discover new commands.",
+        "description": "Send one authenticated command to NOVA's agent port and return its JSON reply. Each request is signed with this boot's key and claims only the capability the command needs (observe, control, power or debug); every request is audited and shown on NOVA's screen. Observe: info, mem, trace, irq, log [n], cells, cat <cell/file>, security, audit [n], tasks. Control: run <app> [arg], notify <text>, theme dark|light|toggle. Debug: selftest, crash, overflow. Power: exit <code>, reboot. Use `help` to discover commands.",
         "inputSchema": {
             "type": "object",
             "properties": {"command": {"type": "string", "description": "e.g. 'mem' or 'cat system/welcome.txt'"}},
@@ -80,7 +80,7 @@ TOOLS = [
     },
     {
         "name": "nova_test",
-        "description": "Run the milestone acceptance test: boot, verify every subsystem over the agent port, capture screenshots, shut down. Returns per-check results.",
+        "description": "Run the acceptance test: boot, verify every subsystem, attack the kernel from a hostile user app and the control plane from a forged client, capture screenshots, shut down. Takes several minutes. Returns per-check results.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

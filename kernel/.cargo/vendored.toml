@@ -1,0 +1,12 @@
+# Supply chain: build only from the audited, vendored sources in the repo.
+# Used by the Makefile whenever the prebuilt x86_64-unknown-none std is installed.
+# (The -Zbuild-std fallback must resolve the standard library's own crates, so it
+# runs with --locked instead: every crate is still pinned by checksum in Cargo.lock.)
+[source.crates-io]
+replace-with = "vendored"
+
+[source.vendored]
+directory = "../vendor/crates"
+
+[net]
+offline = true

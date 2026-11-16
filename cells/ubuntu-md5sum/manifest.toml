@@ -1,0 +1,10 @@
+# Ubuntu's own /usr/bin/md5sum (dynamically linked against glibc and OpenSSL's libcrypto), copied from the
+# build machine by `make linux-apps` and run unmodified through NOVA's Linux personality
+# (ADR-0021). A test fixture, not part of NOVA (GPL-3.0; not redistributed).
+name = "ubuntu-md5sum"
+title = "Ubuntu md5sum"
+version = "host"
+abi = "linux"
+entry = "app.elf"
+args = "/cell/data.txt"
+capabilities = []

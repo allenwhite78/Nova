@@ -1,0 +1,10 @@
+# An unmodified Linux network client (linux-apps/lxnet.c, musl, static). Its manifest names
+# the one host and port it may reach; NOVA enforces that (ADR-0022 N2).
+name = "lxnet"
+title = "Linux program: lxnet"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []
+net = "10.0.2.2:18765"
+args = "10.0.2.2 18765 /hello.txt"

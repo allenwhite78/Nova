@@ -1,0 +1,10 @@
+# An unmodified Linux HTTPS client using the system's OpenSSL from NOVA's signed runtime cell
+# (linux-apps/lxtls.c, glibc, dynamic; ADR-0022 N3). Asks for a name the certificate doesn't carry; must be refused.
+name = "lxtls-wrongname"
+title = "Linux program: lxtls-wrongname"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []
+net = "10.0.2.2:18766"
+args = "10.0.2.2 18766 /big.bin wrong.example /cell/test-ca.pem"

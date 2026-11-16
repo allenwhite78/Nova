@@ -190,17 +190,39 @@ pub mod pmm {
 // ===========================================================================
 
 pub mod vmm {
+    //! Page tables. NOVA builds and owns its kernel address space (Limine's tables
+    //! are discarded at boot) so every page carries exactly the rights it needs:
+    //!
+    //! | region                 | rights          |
+    //! |------------------------|-----------------|
+    //! | kernel .text           | read + execute  |
+    //! | kernel .rodata, requests | read          |
+    //! | kernel .data/.bss      | read + write    |
+    //! | direct map (all RAM)   | read + write    |
+    //! | framebuffer            | read + write, write-combining |
+    //! | kernel stacks          | read + write, unmapped guard page below |
+    //!
+    //! Nothing is ever both writable and executable (W^X), and the whole lower
+    //! half is left unmapped so null and user pointers fault in the kernel.
+
     use super::*;
     use crate::arch;
 
     pub const PRESENT: u64 = 1;
     pub const WRITABLE: u64 = 1 << 1;
+    pub const USER: u64 = 1 << 2;
+    pub const WRITE_THROUGH: u64 = 1 << 3; // with NOVA's PAT: write-combining
+    /// PCD|PWT: PAT entry 3, uncacheable. For device registers (MMIO).
+    pub const UNCACHED: u64 = (1 << 4) | (1 << 3);
     pub const HUGE: u64 = 1 << 7;
     pub const NO_EXECUTE: u64 = 1 << 63;
-    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    const HUGE_2M: u64 = 1 << 21;
 
-    /// Kernel-dynamic window: nothing else lives here, so NOVA can map freely.
+    /// Kernel-dynamic window (stacks, scratch mappings). Nothing else lives here.
     pub const DYNAMIC_BASE: u64 = 0xFFFF_E000_0000_0000;
+    const DYNAMIC_SCRATCH: u64 = DYNAMIC_BASE + 0x1000;
+    const STACKS_BASE: u64 = DYNAMIC_BASE + 0x10_0000;
 
     fn table(phys: u64) -> &'static mut [u64; 512] {
         unsafe { &mut *(phys_to_virt(phys) as *mut [u64; 512]) }
@@ -215,76 +237,420 @@ pub mod vmm {
         ]
     }
 
-    /// Walk the live page tables. Understands 1 GiB and 2 MiB pages.
-    pub fn translate(virt: u64) -> Option<u64> {
-        let idx = indices(virt);
-        let mut t = table(arch::read_cr3() & ADDR_MASK);
-        for (level, &i) in idx.iter().enumerate() {
-            let e = t[i];
+    fn zeroed_frame() -> Result<u64, &'static str> {
+        let f = pmm::alloc(1).ok_or("out of frames for page tables")?;
+        unsafe { core::ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, PAGE as usize) };
+        Ok(f)
+    }
+
+    /// One address space, identified by its top-level table.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Space {
+        pub root: u64,
+    }
+
+    /// A resolved mapping: physical address and the effective rights along the walk.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Mapping {
+        pub phys: u64,
+        pub writable: bool,
+        pub user: bool,
+        pub executable: bool,
+    }
+
+    impl Space {
+        pub fn current() -> Self {
+            Self { root: arch::read_cr3() & ADDR_MASK }
+        }
+
+        pub fn new() -> Result<Self, &'static str> {
+            Ok(Self { root: zeroed_frame()? })
+        }
+
+        pub unsafe fn activate(&self) {
+            arch::write_cr3(self.root);
+        }
+
+        /// Walk the tables. Rights are the intersection across all levels, as the CPU computes them.
+        pub fn translate(&self, virt: u64) -> Option<Mapping> {
+            let idx = indices(virt);
+            let mut t = table(self.root);
+            let (mut w, mut u, mut x) = (true, true, true);
+            for (level, &i) in idx.iter().enumerate() {
+                let e = t[i];
+                if e & PRESENT == 0 {
+                    return None;
+                }
+                w &= e & WRITABLE != 0;
+                u &= e & USER != 0;
+                x &= e & NO_EXECUTE == 0;
+                let size = match level {
+                    1 if e & HUGE != 0 => Some(1u64 << 30),
+                    2 if e & HUGE != 0 => Some(HUGE_2M),
+                    3 => Some(PAGE),
+                    _ => None,
+                };
+                if let Some(size) = size {
+                    let base = e & ADDR_MASK & !(size - 1);
+                    return Some(Mapping { phys: base + (virt & (size - 1)), writable: w, user: u, executable: x });
+                }
+                t = table(e & ADDR_MASK);
+            }
+            None
+        }
+
+        /// Find or create the table at `depth` (1 = PDPT, 2 = PD, 3 = PT) for `virt`.
+        fn table_for(&self, virt: u64, depth: usize, user: bool) -> Result<&'static mut [u64; 512], &'static str> {
+            let idx = indices(virt);
+            let mut t = table(self.root);
+            for &i in &idx[..depth] {
+                let e = t[i];
+                if e & PRESENT == 0 {
+                    // Intermediate entries are permissive; leaves carry the real rights.
+                    t[i] = zeroed_frame()? | PRESENT | WRITABLE | if user { USER } else { 0 };
+                } else if e & HUGE != 0 {
+                    return Err("address is inside a huge page");
+                } else if user && e & USER == 0 {
+                    return Err("user mapping below a supervisor-only table");
+                }
+                t = table(t[i] & ADDR_MASK);
+            }
+            Ok(t)
+        }
+
+        pub fn map(&self, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
+            check_wx(flags)?;
+            let t = self.table_for(virt, 3, flags & USER != 0)?;
+            let i = indices(virt)[3];
+            if t[i] & PRESENT != 0 {
+                return Err("already mapped");
+            }
+            t[i] = (phys & ADDR_MASK) | flags | PRESENT;
+            unsafe { arch::invlpg(virt) };
+            Ok(())
+        }
+
+        fn map_2m(&self, virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
+            check_wx(flags)?;
+            let t = self.table_for(virt, 2, flags & USER != 0)?;
+            let i = indices(virt)[2];
+            if t[i] & PRESENT != 0 {
+                return Err("already mapped (2M)");
+            }
+            t[i] = (phys & ADDR_MASK & !(HUGE_2M - 1)) | flags | HUGE | PRESENT;
+            Ok(())
+        }
+
+        /// Map a physical range, using 2 MiB pages wherever alignment allows.
+        pub fn map_range(&self, virt: u64, phys: u64, len: u64, flags: u64) -> Result<u64, &'static str> {
+            let mut off = 0;
+            let mut pages = 0;
+            while off < len {
+                let (v, p) = (virt + off, phys + off);
+                if v % HUGE_2M == 0 && p % HUGE_2M == 0 && len - off >= HUGE_2M {
+                    self.map_2m(v, p, flags)?;
+                    off += HUGE_2M;
+                } else {
+                    self.map(v, p, flags)?;
+                    off += PAGE;
+                }
+                pages += 1;
+            }
+            Ok(pages)
+        }
+
+        /// Give a mapped user page protection key `key` (bits 59..62 of its entry).
+        pub fn set_pkey(&self, virt: u64, key: u8) -> bool {
+            let idx = indices(virt);
+            let mut t = table(self.root);
+            for &i in &idx[..3] {
+                let e = t[i];
+                if e & PRESENT == 0 || e & HUGE != 0 {
+                    return false;
+                }
+                t = table(e & ADDR_MASK);
+            }
+            let e = &mut t[idx[3]];
+            if *e & PRESENT == 0 || *e & USER == 0 {
+                return false;
+            }
+            *e = (*e & !(0xF << 59)) | ((key as u64 & 0xF) << 59);
+            unsafe { arch::invlpg(virt) };
+            true
+        }
+
+        pub fn unmap(&self, virt: u64) -> Option<u64> {
+            let idx = indices(virt);
+            let mut t = table(self.root);
+            for &i in &idx[..3] {
+                let e = t[i];
+                if e & PRESENT == 0 || e & HUGE != 0 {
+                    return None;
+                }
+                t = table(e & ADDR_MASK);
+            }
+            let e = t[idx[3]];
             if e & PRESENT == 0 {
                 return None;
             }
-            if level == 3 {
-                return Some((e & ADDR_MASK) + (virt & 0xFFF));
-            }
-            if e & HUGE != 0 && level > 0 {
-                let size = if level == 1 { 1u64 << 30 } else { 1u64 << 21 };
-                return Some((e & ADDR_MASK & !(size - 1)) + (virt & (size - 1)));
-            }
-            t = table(e & ADDR_MASK);
+            t[idx[3]] = 0;
+            unsafe { arch::invlpg(virt) };
+            Some(e & ADDR_MASK)
         }
-        None
+
+        /// Visit every present leaf in the upper (kernel) half: (virt, entry, page size).
+        pub fn for_each_kernel_leaf(&self, mut f: impl FnMut(u64, u64, u64)) {
+            let l4 = table(self.root);
+            for i4 in 256..512 {
+                let e4 = l4[i4];
+                if e4 & PRESENT == 0 {
+                    continue;
+                }
+                let l3 = table(e4 & ADDR_MASK);
+                for i3 in 0..512 {
+                    let e3 = l3[i3];
+                    if e3 & PRESENT == 0 {
+                        continue;
+                    }
+                    let v3 = 0xFFFF_0000_0000_0000 | ((i4 as u64) << 39) | ((i3 as u64) << 30);
+                    if e3 & HUGE != 0 {
+                        f(v3, e3 | (e4 & NO_EXECUTE), 1 << 30);
+                        continue;
+                    }
+                    let l2 = table(e3 & ADDR_MASK);
+                    for i2 in 0..512 {
+                        let e2 = l2[i2];
+                        if e2 & PRESENT == 0 {
+                            continue;
+                        }
+                        let v2 = v3 | ((i2 as u64) << 21);
+                        let inherited = (e4 | e3) & NO_EXECUTE;
+                        if e2 & HUGE != 0 {
+                            f(v2, e2 | inherited, HUGE_2M);
+                            continue;
+                        }
+                        let l1 = table(e2 & ADDR_MASK);
+                        for (i1, &e1) in l1.iter().enumerate() {
+                            if e1 & PRESENT != 0 {
+                                f(v2 | ((i1 as u64) << 12), e1 | inherited | (e2 & NO_EXECUTE), PAGE);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    pub fn map(virt: u64, phys: u64, flags: u64) -> Result<(), &'static str> {
-        let idx = indices(virt);
-        let mut t = table(arch::read_cr3() & ADDR_MASK);
-        for &i in &idx[..3] {
-            let e = t[i];
-            if e & PRESENT == 0 {
-                let frame = pmm::alloc(1).ok_or("out of frames for page tables")?;
-                unsafe { core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, PAGE as usize) };
-                t[i] = frame | PRESENT | WRITABLE;
-            } else if e & HUGE != 0 {
-                return Err("address is inside a huge page");
-            }
-            t = table(t[i] & ADDR_MASK);
+    fn check_wx(flags: u64) -> Result<(), &'static str> {
+        if flags & WRITABLE != 0 && flags & NO_EXECUTE == 0 {
+            Err("refusing writable+executable mapping (W^X)")
+        } else {
+            Ok(())
         }
-        if t[idx[3]] & PRESENT != 0 {
-            return Err("already mapped");
-        }
-        t[idx[3]] = (phys & ADDR_MASK) | flags | PRESENT;
-        unsafe { arch::invlpg(virt) };
-        Ok(())
     }
 
-    pub fn unmap(virt: u64) -> Option<u64> {
-        let idx = indices(virt);
-        let mut t = table(arch::read_cr3() & ADDR_MASK);
-        for &i in &idx[..3] {
-            let e = t[i];
-            if e & PRESENT == 0 || e & HUGE != 0 {
-                return None;
-            }
-            t = table(e & ADDR_MASK);
-        }
-        let e = t[idx[3]];
-        if e & PRESENT == 0 {
-            return None;
-        }
-        t[idx[3]] = 0;
-        unsafe { arch::invlpg(virt) };
-        Some(e & ADDR_MASK)
+    // ---- the kernel address space -----------------------------------------------
+
+    extern "C" {
+        static __requests_start: u8;
+        static __requests_end: u8;
+        static __text_start: u8;
+        static __text_end: u8;
+        static __rodata_start: u8;
+        static __rodata_end: u8;
+        static __data_start: u8;
+        static __data_end: u8;
     }
 
-    /// Prove the mapper end to end: map a fresh frame at a new virtual address,
-    /// write through the new mapping, read back through the direct map, then undo.
+    #[derive(Clone, Copy, Default)]
+    pub struct KernelSpaceReport {
+        pub text_pages: u64,
+        pub rodata_pages: u64,
+        pub data_pages: u64,
+        pub direct_map_bytes: u64,
+        pub framebuffer_bytes: u64,
+        pub table_frames: u64,
+    }
+
+    /// Root of the kernel address space. Atomic, not locked: fault and watchdog paths
+    /// read it from interrupt context.
+    static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    pub fn kernel_space() -> Space {
+        let root = KERNEL_ROOT.load(Ordering::Acquire);
+        assert!(root != 0, "kernel space not built");
+        Space { root }
+    }
+
+    /// Build NOVA's own kernel address space from Limine's memory map, then switch to it.
+    pub fn build_kernel_space(map: &limine::MemmapResponse, pat: bool) -> Result<KernelSpaceReport, &'static str> {
+        let old = Space::current();
+        let new = Space::new()?;
+        let free_before = pmm::stats().free_bytes;
+        let mut r = KernelSpaceReport::default();
+
+        // Pre-create every upper-half top-level slot so that user address spaces can
+        // share the kernel half by copying 256 entries, and later kernel mappings
+        // remain visible to them.
+        for i in 256..512 {
+            table(new.root)[i] = zeroed_frame()? | PRESENT | WRITABLE;
+        }
+
+        // Kernel image, section by section, at the exact physical pages Limine used.
+        // 0 = rodata, 1 = text, 2 = data (for the report).
+        let sections: [(u64, u64, u64, usize); 4] = unsafe {
+            [
+                (&__requests_start as *const u8 as u64, &__requests_end as *const u8 as u64, NO_EXECUTE, 0),
+                (&__text_start as *const u8 as u64, &__text_end as *const u8 as u64, 0, 1),
+                (&__rodata_start as *const u8 as u64, &__rodata_end as *const u8 as u64, NO_EXECUTE, 0),
+                (&__data_start as *const u8 as u64, &__data_end as *const u8 as u64, WRITABLE | NO_EXECUTE, 2),
+            ]
+        };
+        for (start, end, flags, kind) in sections {
+            let mut v = start;
+            while v < end {
+                let m = old.translate(v).ok_or("kernel page not mapped by bootloader")?;
+                new.map(v, m.phys, flags)?;
+                match kind {
+                    0 => r.rodata_pages += 1,
+                    1 => r.text_pages += 1,
+                    _ => r.data_pages += 1,
+                }
+                v += PAGE;
+            }
+        }
+
+        // Direct map of RAM the kernel may touch. Reserved and bad ranges stay unmapped.
+        for e in map.entries() {
+            let flags = match e.kind {
+                limine::MEM_USABLE
+                | limine::MEM_BOOTLOADER_RECLAIMABLE
+                | limine::MEM_KERNEL_AND_MODULES
+                | limine::MEM_ACPI_RECLAIMABLE
+                | limine::MEM_ACPI_NVS => WRITABLE | NO_EXECUTE,
+                // With PAT reprogrammed, PWT selects write-combining for the framebuffer.
+                limine::MEM_FRAMEBUFFER if pat => WRITABLE | NO_EXECUTE | WRITE_THROUGH,
+                limine::MEM_FRAMEBUFFER => WRITABLE | NO_EXECUTE,
+                _ => continue,
+            };
+            let base = align_down(e.base, PAGE);
+            let len = align_up(e.base + e.length, PAGE) - base;
+            new.map_range(phys_to_virt(base), base, len, flags)?;
+            if e.kind == limine::MEM_FRAMEBUFFER {
+                r.framebuffer_bytes += len;
+            } else {
+                r.direct_map_bytes += len;
+            }
+        }
+
+        unsafe {
+            if pat {
+                arch::pat_enable_write_combining();
+            }
+            new.activate();
+        }
+        KERNEL_ROOT.store(new.root, Ordering::Release);
+        r.table_frames = (free_before - pmm::stats().free_bytes) / PAGE;
+        Ok(r)
+    }
+
+    // ---- guard-paged kernel stacks --------------------------------------------------
+
+    static NEXT_STACK: AtomicU64 = AtomicU64::new(STACKS_BASE);
+
+    /// Device registers mapped for the kernel (IOMMU units), uncached, never executable.
+    const MMIO_BASE: u64 = DYNAMIC_BASE + 0x40_0000_0000;
+    static NEXT_MMIO: AtomicU64 = AtomicU64::new(MMIO_BASE);
+
+    /// Map `len` bytes of device registers at physical `phys` into the kernel, uncached.
+    pub fn map_mmio(phys: u64, len: u64) -> Result<u64, &'static str> {
+        let base = align_down(phys, PAGE);
+        let span = align_up(phys + len, PAGE) - base;
+        if span > 64 << 20 {
+            return Err("MMIO range too large");
+        }
+        let virt = NEXT_MMIO.fetch_add(span + PAGE, Ordering::Relaxed);
+        let space = kernel_space();
+        let mut off = 0;
+        while off < span {
+            space.map(virt + off, base + off, WRITABLE | NO_EXECUTE | UNCACHED)?;
+            off += PAGE;
+        }
+        Ok(virt + (phys - base))
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Stack {
+        pub guard: u64,
+        pub bottom: u64,
+        pub top: u64,
+    }
+
+    static STACKS: SpinLock<[Option<(&'static str, Stack)>; 8]> = SpinLock::new([None; 8]);
+
+    /// Allocate a kernel stack with an unmapped guard page beneath it: an overflow
+    /// faults immediately instead of silently corrupting whatever lies below.
+    pub fn alloc_stack(name: &'static str, pages: u64) -> Result<Stack, &'static str> {
+        let span = (pages + 1) * PAGE;
+        let guard = NEXT_STACK.fetch_add(span + PAGE, Ordering::Relaxed);
+        let bottom = guard + PAGE;
+        let space = kernel_space();
+        for i in 0..pages {
+            let f = pmm::alloc(1).ok_or("out of frames for stack")?;
+            space.map(bottom + i * PAGE, f, WRITABLE | NO_EXECUTE)?;
+        }
+        let s = Stack { guard, bottom, top: bottom + pages * PAGE };
+        if let Some(slot) = STACKS.lock().iter_mut().find(|s| s.is_none()) {
+            *slot = Some((name, s));
+        }
+        Ok(s)
+    }
+
+    /// Which stack's guard page contains `addr`, if any. Used by the double-fault path.
+    pub fn guard_hit(addr: u64) -> Option<&'static str> {
+        let stacks = STACKS.try_lock()?;
+        stacks.iter().flatten().find(|(_, s)| addr >= s.guard && addr < s.bottom).map(|(n, _)| *n)
+    }
+
+    pub fn stacks() -> alloc::vec::Vec<(&'static str, Stack)> {
+        STACKS.lock().iter().flatten().copied().collect()
+    }
+
+    // ---- audit and self-tests ----------------------------------------------------------
+
+    #[derive(Clone, Copy, Default)]
+    pub struct WxAudit {
+        pub leaves: u64,
+        pub executable_bytes: u64,
+        pub writable_executable: u64,
+    }
+
+    /// Walk every kernel-half mapping and count pages that are writable AND executable.
+    pub fn wx_audit() -> WxAudit {
+        let mut a = WxAudit::default();
+        kernel_space().for_each_kernel_leaf(|_, e, size| {
+            a.leaves += 1;
+            let exec = e & NO_EXECUTE == 0;
+            if exec {
+                a.executable_bytes += size;
+                if e & WRITABLE != 0 {
+                    a.writable_executable += 1;
+                }
+            }
+        });
+        a
+    }
+
+    /// Map a fresh frame at a new virtual address, write through it, read back via the
+    /// direct map, refuse a W+X request, then undo.
     pub fn self_test() -> Result<(), &'static str> {
+        let space = Space::current();
         let frame = pmm::alloc(1).ok_or("no frame")?;
-        let va = DYNAMIC_BASE + 0x1000;
-        map(va, frame, WRITABLE | NO_EXECUTE)?;
-        if translate(va) != Some(frame) {
-            return Err("translate mismatch");
+        let va = DYNAMIC_SCRATCH;
+        space.map(va, frame, WRITABLE | NO_EXECUTE)?;
+        match space.translate(va) {
+            Some(m) if m.phys == frame && m.writable && !m.executable => {}
+            _ => return Err("translate mismatch"),
         }
         unsafe {
             let p = va as *mut u64;
@@ -298,8 +664,11 @@ pub mod vmm {
                 }
             }
         }
-        if unmap(va) != Some(frame) || translate(va).is_some() {
+        if space.unmap(va) != Some(frame) || space.translate(va).is_some() {
             return Err("unmap failed");
+        }
+        if space.map(va, frame, WRITABLE).is_ok() {
+            return Err("mapper accepted a writable+executable page");
         }
         pmm::free(frame, 1);
         Ok(())

@@ -1,6 +1,6 @@
 # ADR-0005: A machine control plane from day one (the agent port)
 
-**Status:** accepted (Milestone 1)
+**Status:** accepted (Milestone 1); security consequences superseded by ADR-0007
 
 ## Context
 The brief wants NOVA to be AI-native, testable at every milestone, and developed largely by an AI engineer (Claude Code). All three need the system to be operable by software, not only by a human looking at a screen.

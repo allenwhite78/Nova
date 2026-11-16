@@ -76,3 +76,14 @@ pub fn init() {
         asm!("ltr {0:x}", in(reg) TSS_SEL, options(nostack, preserves_flags));
     }
 }
+
+/// Point an interrupt-stack-table slot (1..=7) at a new stack top.
+pub fn set_ist(index: usize, top: u64) {
+    assert!((1..=7).contains(&index));
+    unsafe { ((TSS.get() as *mut u8).add(36 + (index - 1) * 8) as *mut u64).write_unaligned(top) };
+}
+
+/// The stack the CPU switches to when an interrupt arrives from user mode (ring 3).
+pub fn set_rsp0(top: u64) {
+    unsafe { ((TSS.get() as *mut u8).add(4) as *mut u64).write_unaligned(top) };
+}

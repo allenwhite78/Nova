@@ -1,0 +1,10 @@
+# An unmodified Linux HTTPS client using the system's OpenSSL from NOVA's signed runtime cell
+# (linux-apps/lxtls.c, glibc, dynamic; ADR-0022 N3). Trusts only the test CA in its own cell; must verify and fetch.
+name = "lxtls"
+title = "Linux program: lxtls"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []
+net = "10.0.2.2:18766"
+args = "10.0.2.2 18766 /big.bin nova-test.local /cell/test-ca.pem"

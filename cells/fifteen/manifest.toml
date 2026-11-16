@@ -1,0 +1,8 @@
+# Fifteen: a windowed app written as a WebAssembly module (Rust, no_std, NOVA API).
+name = "fifteen"
+title = "Fifteen"
+version = "0.1.0"
+kind = "app"
+entry = "app.wasm"
+capabilities = ["window", "random"]
+fuel = 20000000

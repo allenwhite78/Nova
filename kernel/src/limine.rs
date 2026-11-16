@@ -62,6 +62,13 @@ impl BootloaderInfo {
 }
 
 #[repr(C)]
+pub struct Rsdp {
+    pub revision: u64,
+    /// Physical address of the ACPI RSDP (base revision 3).
+    pub address: u64,
+}
+
+#[repr(C)]
 pub struct Hhdm {
     pub revision: u64,
     pub offset: u64,
@@ -216,6 +223,10 @@ pub static MODULES: Request<ModuleResponse> = Request::new(0x3e7e279702be32af, 0
 #[used]
 #[link_section = ".limine_requests"]
 pub static EXECUTABLE_ADDRESS: Request<ExecutableAddress> = Request::new(0x71ba76863cc55f63, 0xb2644a48c516a487);
+
+#[used]
+#[link_section = ".limine_requests"]
+pub static RSDP: Request<Rsdp> = Request::new(0xc5e77b6b397e7b43, 0x27637845accdcf3c);
 
 #[used]
 #[link_section = ".limine_requests"]

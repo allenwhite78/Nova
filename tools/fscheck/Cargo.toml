@@ -1,0 +1,13 @@
+[package]
+name = "fscheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host build of NOVA's read-only file-system readers, for comparison with The Sleuth Kit and libfsapfs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

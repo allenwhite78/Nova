@@ -1,0 +1,19 @@
+
+
+BusyBox v1.36.1 (Ubuntu 1:1.36.1-6ubuntu3.1) built-in shell (ash)
+Enter 'help' for a list of built-in commands.
+
+nova$ [6necho hello world
+hello world
+nova$ [6nfor i in 1 2 3; do echo n$i; done
+n1
+n2
+n3
+nova$ [6nls
+a          b.sh       busybox    c.txt      code.c     notes.txt
+nova$ [6ncat notes.txt | wc -l
+119
+nova$ [6nnova$ cat notes.txt | wc -l[J[J[J[J[Jhead -3
+sh: whead: not found
+cat: write error: Broken pipe
+nova$ [6n

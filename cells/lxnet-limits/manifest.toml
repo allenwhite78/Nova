@@ -1,0 +1,10 @@
+# The same client (glibc, dynamic) reporting what NOVA's network policy lets it do: only the
+# hosts and ports named here, names only from this list, no UDP, IPv6 or raw sockets.
+name = "lxnet-limits"
+title = "Linux program: lxnet-limits"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []
+net = "api.anthropic.com:443 10.0.2.2:18765"
+args = "x 0 / limits"

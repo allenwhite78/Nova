@@ -1,0 +1,10 @@
+# Ubuntu's own /usr/bin/seq (GNU coreutils, dynamically linked against glibc), copied from the
+# build machine by `make linux-apps` and run unmodified through NOVA's Linux personality
+# (ADR-0021). A test fixture, not part of NOVA (GPL-3.0; not redistributed).
+name = "ubuntu-seq"
+title = "Ubuntu seq"
+version = "host"
+abi = "linux"
+entry = "app.elf"
+args = "1 7 100"
+capabilities = []

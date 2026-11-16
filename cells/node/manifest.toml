@@ -1,0 +1,14 @@
+# Node.js 22 (the official build from the build machine, symbols stripped), run unmodified
+# through NOVA's Linux personality (ADR-0022 N3/C1: Claude Code is a Node.js program). Always
+# with --jitless: NOVA never lets a program make new machine code, so V8 runs its bytecode
+# interpreter. A test fixture, not part of NOVA (MIT; not redistributed).
+name = "node"
+title = "Node.js"
+version = "host"
+abi = "linux"
+entry = "app.elf"
+args = "--jitless /cell/demo.js"
+capabilities = []
+net = "10.0.2.2:18766"
+# Node starts slowly in the bytecode interpreter under emulation: 20 s of CPU per run.
+cpu_ms = 20000

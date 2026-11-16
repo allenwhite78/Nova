@@ -1,0 +1,8 @@
+# The Wasm probe's compute workload (run bench 10), compiled to native code.
+name = "bench"
+title = "Wasm benchmark (compiled)"
+version = "0.1.0"
+kind = "app"
+entry = "app.wasm"
+capabilities = ["log"]
+fuel = 500000000

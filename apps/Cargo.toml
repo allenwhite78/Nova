@@ -1,0 +1,78 @@
+[package]
+name = "nova-apps"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "First native NOVA user programs (ring 3)"
+
+[lib]
+name = "nova_app"
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hello"
+test = false
+bench = false
+
+[[bin]]
+name = "hostile"
+test = false
+bench = false
+
+[[bin]]
+name = "calculator"
+test = false
+bench = false
+
+[[bin]]
+name = "notes"
+test = false
+bench = false
+
+[[bin]]
+name = "rogue"
+test = false
+bench = false
+
+[[bin]]
+name = "lumenc"
+path = "src/bin/lumenc/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "fsread"
+path = "src/bin/fsread/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "fview"
+path = "src/bin/fview/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "wasm"
+path = "src/bin/wasm/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "netdrv"
+test = false
+bench = false
+
+[dependencies]
+# ADR-0022: the TCP/IP stack of the network service cell (netdrv). Vendored (vendor/crates).
+smoltcp = { version = "=0.12.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4", "socket-dns"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1

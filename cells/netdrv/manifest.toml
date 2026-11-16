@@ -1,0 +1,9 @@
+# NOVA's network service (ADR-0022): the virtio network card's driver and the TCP/IP stack
+# (smoltcp) in one sandboxed cell. Every packet is parsed here, never in the kernel; the
+# card reaches only this cell's own frame buffers (IOMMU); restarted if it crashes.
+name = "netdrv"
+title = "Network service (virtio-net + TCP/IP)"
+version = "0.1.0"
+kind = "driver"
+entry = "app.elf"
+capabilities = ["clock", "device", "random"]

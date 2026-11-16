@@ -1,0 +1,8 @@
+# A Linux program that tries to break out of NOVA's Linux personality (ADR-0021).
+name = "lxhostile-memory"
+title = "Linux program: lxhostile-memory"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []
+args = "memory"

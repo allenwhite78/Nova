@@ -1,0 +1,9 @@
+# An unmodified Linux program using POSIX threads (linux-apps/lxthreads.c), run through
+# NOVA's Linux personality (ADR-0021 L2c). No NOVA capabilities.
+name = "lxdeadlock"
+title = "Linux program: lxdeadlock"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []
+args = "deadlock"

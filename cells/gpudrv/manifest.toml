@@ -1,0 +1,9 @@
+# NOVA's display driver (virtio-gpu, 2D), sandboxed: one GPU, DMA only into its own
+# surface pages (IOMMU), hardware cursor, restarted if it crashes while the desktop
+# carries on on the firmware framebuffer.
+name = "gpudrv"
+title = "Display driver (virtio GPU)"
+version = "0.1.0"
+kind = "driver"
+entry = "app.elf"
+capabilities = ["clock", "device"]

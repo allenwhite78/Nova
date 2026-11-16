@@ -1,0 +1,9 @@
+# A Linux app that pushes its work to the NOVA repository (ADR-0023): its home folder is
+# private (store), and it may push to repository "nova", only to branches starting "claude/".
+name = "lxrepo"
+title = "Linux program: lxrepo"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = ["store"]
+repo = "nova claude/"

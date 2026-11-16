@@ -1,0 +1,13 @@
+[package]
+name = "fmtcheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host build of NOVA's file-format decoders (the fview cell), for comparison with reference libraries"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

@@ -1,0 +1,8 @@
+# The Lumen compiler. It reads source given to it and hands back a WebAssembly module or
+# an error, through "emit". It has no other capability.
+name = "lumenc"
+title = "Lumen compiler"
+version = "0.1.0"
+kind = "tool"
+entry = "app.elf"
+capabilities = ["emit"]

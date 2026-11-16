@@ -1,0 +1,10 @@
+# Processes in an unmodified Linux program (linux-apps/lxspawn.c, glibc, dynamic; ADR-0022):
+# fork + exec, posix_spawn, copy-on-write fork, waitpid, SIGCHLD. `processes` lets it start
+# child processes that run only signed programs: here /cell/child (linux-apps/lxchild.c).
+name = "lxspawn-limits"
+title = "Linux program: lxspawn-limits"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = ["processes", "store"]
+args = "limits"

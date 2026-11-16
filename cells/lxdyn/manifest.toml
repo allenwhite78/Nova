@@ -1,0 +1,8 @@
+# The lxhello program, dynamically linked the ordinary way (gcc, PIE, glibc shared library):
+# NOVA loads it with glibc's own dynamic loader from the linux-runtime cell (ADR-0021).
+name = "lxdyn"
+title = "Linux program: lxdyn (dynamic)"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []

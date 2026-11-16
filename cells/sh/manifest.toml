@@ -1,0 +1,12 @@
+# A shell in a terminal window (ADR-0024): Ubuntu's BusyBox 1.36.1 (busybox-static, GPL-2.0,
+# not modified; COPYRIGHT-busybox in the linux-runtime cell), started as `sh` so it runs its
+# shell, interactively. Its commands (ls, vi, grep...) are BusyBox's, from the runtime cell.
+# With `processes` it starts pipelines and jobs; /tmp is private; files it saves are in its
+# own folder (/home).
+name = "sh"
+title = "Shell"
+version = "1.36.1"
+abi = "linux"
+entry = "app.elf"
+terminal = "yes"
+capabilities = ["processes", "store"]

@@ -124,3 +124,59 @@ impl<const N: usize> core::fmt::Write for FixedStr<N> {
         Ok(())
     }
 }
+
+/// A lock for state never touched from interrupt handlers (the desktop). Unlike
+/// `SpinLock` it leaves interrupts on, so long renders do not stall the timer,
+/// mouse or keyboard. On one core, contention can only mean re-entry, which is a
+/// bug, so it panics with a clear message instead of deadlocking.
+pub struct Mutex<T> {
+    locked: AtomicBool,
+    name: &'static str,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for Mutex<T> {}
+
+impl<T> Mutex<T> {
+    pub const fn new(name: &'static str, v: T) -> Self {
+        Self { locked: AtomicBool::new(false), name, data: UnsafeCell::new(v) }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        if self.locked.swap(true, Ordering::Acquire) {
+            panic!("re-entrant lock of '{}'", self.name);
+        }
+        MutexGuard { lock: self }
+    }
+
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        if self.locked.swap(true, Ordering::Acquire) {
+            None
+        } else {
+            Some(MutexGuard { lock: self })
+        }
+    }
+}
+
+pub struct MutexGuard<'a, T> {
+    lock: &'a Mutex<T>,
+}
+
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for MutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}

@@ -1,0 +1,8 @@
+# Shows what is inside a file (text, tables, pictures, Office documents). File formats are
+# hostile input, so the decoders run here with one capability: hand back the result.
+name = "fview"
+title = "File viewer"
+version = "0.1.0"
+kind = "tool"
+entry = "app.elf"
+capabilities = ["emit"]

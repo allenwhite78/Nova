@@ -1,0 +1,9 @@
+# Supply chain: build only from the vendored, audited sources in the repo.
+[source.crates-io]
+replace-with = "vendored"
+
+[source.vendored]
+directory = "../../vendor/crates"
+
+[net]
+offline = true

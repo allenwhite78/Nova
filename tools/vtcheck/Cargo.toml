@@ -1,0 +1,13 @@
+[package]
+name = "vtcheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host build of NOVA's terminal emulator (kernel/src/ui/vt.rs), for comparison with pyte and fuzzing"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

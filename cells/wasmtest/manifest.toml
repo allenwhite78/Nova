@@ -1,0 +1,10 @@
+# Runtime probe: conformance output (no argument) and deliberate misbehaviour (1-9).
+# Only "log": random_get and nova.ui must be refused. A small fuel budget makes runaway
+# loops end quickly.
+name = "wasmtest"
+title = "Wasm probe"
+version = "0.1.0"
+kind = "app"
+entry = "app.wasm"
+capabilities = ["log"]
+fuel = 15000000

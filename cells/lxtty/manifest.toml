@@ -1,0 +1,9 @@
+# A terminal program, step by step (ADR-0024): line input, raw keys, the cursor report,
+# resize, ^C, an output flood and timeouts, in a terminal window.
+name = "lxtty"
+title = "Terminal test"
+version = "1.0"
+abi = "linux"
+entry = "app.elf"
+terminal = "yes"
+capabilities = []

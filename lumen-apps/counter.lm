@@ -1,0 +1,24 @@
+# A counter: state, a view, buttons with inline handlers.
+app "Counter" needs window
+
+state count = 0
+state step = 1
+
+view {
+  title "Counter"
+  display "{count}"
+  row {
+    button "-" { count = count - step }
+    button "+" { count = count + step }
+    accent "Reset" { count = 0 }
+  }
+  row {
+    for s in 1..4 {
+      button "step {s * s}" { step = s * s }
+    }
+  }
+  status if count == 0 { "Ready" } else { "Count is {count}, step {step}" }
+}
+
+on key "up" { count = count + step }
+on key "down" { count = count - step }

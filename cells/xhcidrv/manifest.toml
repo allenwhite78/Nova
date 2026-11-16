@@ -1,0 +1,10 @@
+# NOVA's USB driver (xHCI host controller), sandboxed. It may drive the one USB
+# controller the kernel lends it; the controller can reach only this cell's DMA buffers
+# (IOMMU domain); it sleeps on the controller's interrupts. It reports devices and HID
+# reports; the kernel decides whether a new keyboard is believed (the keyboard gate).
+name = "xhcidrv"
+title = "USB driver (xHCI)"
+version = "0.1.0"
+kind = "driver"
+entry = "app.elf"
+capabilities = ["clock", "device"]

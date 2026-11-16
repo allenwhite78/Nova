@@ -1,0 +1,7 @@
+# Calculator: a user-space app. It may only open a window.
+name = "calculator"
+title = "Calculator"
+version = "0.1.0"
+kind = "app"
+entry = "app.elf"
+capabilities = ["window"]

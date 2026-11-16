@@ -26,16 +26,17 @@ This document answers the ten questions in the founding brief (`docs/BRIEF.md`).
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
+- **Security**: principles, threat model and the evidence for every control are in [SECURITY.md](SECURITY.md).
 - **Kernel [built, partial]**: small, capability-based, message-passing. Owns the CPU, memory, interrupts and the capability table. No filesystems, no network stack and no drivers beyond the bare minimum needed to boot.
 - **Cells [built: data cells; next: code]**: the unit of deployment. A cell is a content-addressed bundle containing code (WebAssembly), data, a manifest declaring the capabilities it wants, and a signature. Cells run without installation: they are mapped into RAM and started.
-- **Two isolation tiers [planned]**: application and service cells run as WebAssembly with *software* isolation inside a shared kernel address space. Calls between them cost roughly a function call, not a context switch. Untrusted native code (drivers that must touch hardware) runs in *hardware*-isolated user processes. This is the Singularity/Theseus insight applied with a mainstream, toolchain-rich bytecode.
+- **Two isolation tiers [hardware tier built; Wasm built as an interpreter inside the hardware tier]**: ring-3 apps with their own address spaces, a W^X loader and a capability-checked syscall gate exist (ADR-0008). WebAssembly cells run today on an interpreter inside a ring-3 process (ADR-0012); the in-kernel software-isolated tier below remains the target. Application and service cells run as WebAssembly with *software* isolation inside a shared kernel address space. Calls between them cost roughly a function call, not a context switch. Untrusted native code (drivers that must touch hardware) runs in *hardware*-isolated user processes. This is the Singularity/Theseus insight applied with a mainstream, toolchain-rich bytecode.
 - **Surfaces**: the screen is one consumer of system state. The agent port is another. Neither is privileged over the other.
 
 ## 2. Languages and toolchain
 
 | Layer | Choice | Why |
 |---|---|---|
-| Kernel | **Rust** (`no_std`, stable toolchain) | Memory safety without a runtime, strong typing at the hardware boundary, `unsafe` confined and auditable. Zero external crates in the kernel. |
+| Kernel | **Rust** (`no_std`, stable toolchain) | Memory safety without a runtime, strong typing at the hardware boundary, `unsafe` confined and auditable. One vendored crypto crate (ADR-0006), nothing else. |
 | Assembly | Inline Rust `asm!` / `global_asm!` only | Trap entry, segment reload and port I/O. No separate assembler. |
 | Bootloader | **Limine 9.x** (vendored, BSD-2) | Mature UEFI + BIOS loader. Hands over a framebuffer, memory map and HHDM, and loads modules (our RAM cells). See ADR-0001. |
 | Apps & services | **WebAssembly** components | Any language can target it; sandboxed by construction; portable SDK. See ADR-0003. |
@@ -61,16 +62,19 @@ Capabilities are unforgeable handles held in per-cell tables. There is no ambien
 
 - Physical memory: bitmap frame allocator over Limine's memory map; all RAM reachable through the higher-half direct map.
 - The kernel heap (32 MiB, first-fit, coalescing) is carved from RAM at boot.
-- Cells are verified (FNV-1a in M1, Ed25519 signatures from M3) and registered before the UI starts.
+- Cells are **Ed25519-signed [built]** and verified against the kernel's trusted key before a byte is parsed, then measured (SHA-512).
 - **Persistence [next]** is an *overlay*, not a dependency: when storage exists, user objects and newer cell versions are written to it and preferred at the next boot. When it does not, NOVA runs exactly the same, minus persistence.
 - **Updates [planned]** are atomic: a system state is a list of cell hashes. Upgrading means writing a new list; rollback means booting the previous one.
 
 ## 5. GUI architecture
 
+> **Status [built]:** the desktop described below exists. See ADR-0009 (spaces, compositor, locking) and ADR-0010 (described UI). The original design notes follow.
+
+
 **[built]** A software renderer: anti-aliased text from pre-rasterised Inter/DejaVu atlases, AA shapes, alpha blending, and a two-layer compositor (a static base layer plus live widgets that repaint only their own dirty rectangles). Dark and light themes are supported.
 
-**[next] Interaction model: "spaces", not windows.** The desktop metaphor of overlapping windows over a folder is replaced by:
-- A **command surface** (keyboard-first, natural-language capable). You state what you want to do and the system brings the right cells.
+**[built] Interaction model: "spaces", not windows.** The desktop metaphor of overlapping windows over a folder is replaced by:
+- A **command surface** [built: the intent bar, ADR-0013] (keyboard-first, plain-language). You state what you want to do and the system brings the right cells, or just answers.
 - **Spaces**: full-screen task contexts made of tiled cells. Switching a space switches the whole context (which apps, which objects, which agent permissions).
 - **Live objects** instead of files in folders (§8). The file browser becomes a query view.
 
@@ -92,15 +96,18 @@ Browser: not before Milestone 7, and only by porting an engine (Servo is the nat
 ```
 nova/
 ├── kernel/            Rust kernel crate (no dependencies)
-│   ├── src/           arch, gdt, interrupts, memory, cells, gfx, ui, agent, …
+│   ├── src/           arch, gdt, interrupts, memory, task, cells, crypto, agent, shell, …
+│   ├── src/ui/        desktop: compositor, window manager, intent bar, system apps
 │   └── assets/fonts/  generated glyph atlases (tools/mkfont.py)
 ├── cells/system/      contents of the system RAM cell
 ├── boot/limine.conf   boot configuration
+├── apps/              ring-3 user programs (hello, hostile) built into signed cells
 ├── vendor/limine/     pinned bootloader binaries (BSD-2)
+├── vendor/crates/     vendored, checksum-pinned Rust crates (ed25519-compact)
 ├── tools/
 │   ├── nova.py        QEMU harness: boot, agent commands, screenshots, keys, tests
 │   ├── nova_mcp.py    MCP server exposing nova.py to Claude Code
-│   ├── mkcell.py      RAM cell packer
+│   ├── novacell/      cell packer + Ed25519 signer/verifier (Rust)
 │   └── mkfont.py      font rasteriser
 ├── docs/              architecture, ADRs, agent API, roadmap, limitations, benchmarks
 ├── .mcp.json          registers the NOVA tools with Claude Code
@@ -141,6 +148,6 @@ Milestone 1 (Core) is **complete**: see `README.md` for the acceptance results a
 ### C. A machine-native control plane (the agent port)
 - **Problem**: automation and AI usually drive software by scraping UIs or shelling out. That is fragile, over-privileged and hard to audit.
 - **Alternative**: every system service exposes a typed, permissioned, logged interface alongside its UI. AI, scripts, tests and remote tools use it. AI never "clicks"; it calls capabilities, and the user sees and approves what it does.
-- **Implementation**: **[built]** the COM2 agent port with 15 commands, used by the test harness and by Claude Code through MCP. **[next]** typed IDL, per-caller capabilities and an audit log, served over the network as well as serial.
+- **Implementation**: **[built]** the COM2 agent port: authenticated per request (HMAC-SHA-512, nonce, sequence), capability-scoped, audited and visible on screen (ADR-0007). Used by the test harness and by Claude Code through MCP. **[next]** typed IDL, authenticated responses, network transport.
 - **Trade-offs**: every service needs an interface schema, which is extra work up front.
 - **Test**: NOVA's own development. Claude Code builds and tests NOVA exclusively through this interface, so its coverage and ergonomics are exercised daily.

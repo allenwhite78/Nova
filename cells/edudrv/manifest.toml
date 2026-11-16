@@ -1,0 +1,9 @@
+# A sandboxed driver for QEMU's "edu" device (a device with a DMA engine). It may drive
+# the one device the kernel grants for each run, and hand back one result. Its device can
+# only reach the DMA buffers the kernel gave it (IOMMU domain).
+name = "edudrv"
+title = "edu device driver"
+version = "0.1.0"
+kind = "driver"
+entry = "app.elf"
+capabilities = ["emit", "device"]

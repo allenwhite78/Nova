@@ -72,11 +72,29 @@ pub struct Canvas {
     pub w: i32,
     pub h: i32,
     pub px: Vec<Rgb>,
+    /// Every drawing operation is clipped to this rectangle (damage-limited redraws).
+    scissor: Rect,
 }
 
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Self {
-        Self { w, h, px: vec![0; (w * h) as usize] }
+        Self { w, h, px: vec![0; (w * h) as usize], scissor: Rect::new(0, 0, w, h) }
+    }
+
+    /// Restrict drawing to `r` (intersected with the canvas).
+    pub fn set_scissor(&mut self, r: Rect) {
+        self.scissor = Rect::new(0, 0, self.w, self.h);
+        self.scissor = self.clip(r);
+    }
+
+    pub fn reset_scissor(&mut self) {
+        self.scissor = Rect::new(0, 0, self.w, self.h);
+    }
+
+    #[inline]
+    fn in_scissor(&self, x: i32, y: i32) -> bool {
+        let s = self.scissor;
+        x >= s.x && y >= s.y && x < s.x + s.w && y < s.y + s.h
     }
 
     #[inline]
@@ -86,14 +104,14 @@ impl Canvas {
 
     #[inline]
     pub fn put(&mut self, x: i32, y: i32, c: Rgb) {
-        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+        if self.in_scissor(x, y) {
             self.px[(y * self.w + x) as usize] = c;
         }
     }
 
     #[inline]
     pub fn mix(&mut self, x: i32, y: i32, c: Rgb, a: u32) {
-        if x >= 0 && y >= 0 && x < self.w && y < self.h && a > 0 {
+        if a > 0 && self.in_scissor(x, y) {
             let i = (y * self.w + x) as usize;
             self.px[i] = blend(self.px[i], c, a);
         }
@@ -108,20 +126,153 @@ impl Canvas {
     }
 
     pub fn clip(&self, r: Rect) -> Rect {
-        let x0 = r.x.max(0);
-        let y0 = r.y.max(0);
-        let x1 = (r.x + r.w).min(self.w);
-        let y1 = (r.y + r.h).min(self.h);
-        Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+        let s = self.scissor;
+        let x0 = r.x.max(s.x);
+        let y0 = r.y.max(s.y);
+        let x1 = (r.x + r.w).min(s.x + s.w);
+        let y1 = (r.y + r.h).min(s.y + s.h);
+        if x1 <= x0 || y1 <= y0 {
+            return Rect::new(x0, y0, 0, 0); // no overlap: nothing to touch in either axis
+        }
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
     pub fn fill(&mut self, r: Rect, c: Rgb, a: u32) {
+        if a >= 255 {
+            return self.fill_opaque(r, c);
+        }
         let r = self.clip(r);
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
                 self.mix(x, y, c, a);
             }
         }
+    }
+
+    /// Opaque fill: a slice fill per row.
+    pub fn fill_opaque(&mut self, r: Rect, c: Rgb) {
+        let r = self.clip(r);
+        for y in r.y..r.y + r.h {
+            let a = (y * self.w + r.x) as usize;
+            self.px[a..a + r.w as usize].fill(c);
+        }
+    }
+
+    /// Draw an RGBA picture (w x h) scaled into `dst` (nearest neighbour), blended over what
+    /// is there by its alpha, clipped. Used for previews of decoded images.
+    pub fn image(&mut self, dst: Rect, w: u32, h: u32, rgba: &[u8]) {
+        if w == 0 || h == 0 || dst.w <= 0 || dst.h <= 0 || rgba.len() < w as usize * h as usize * 4 {
+            return;
+        }
+        let r = self.clip(dst);
+        for y in r.y..r.y + r.h {
+            let sy = ((y - dst.y) as u64 * h as u64 / dst.h as u64) as usize;
+            for x in r.x..r.x + r.w {
+                let sx = ((x - dst.x) as u64 * w as u64 / dst.w as u64) as usize;
+                let o = (sy * w as usize + sx) * 4;
+                self.mix(x, y, rgb(rgba[o], rgba[o + 1], rgba[o + 2]), rgba[o + 3] as u32);
+            }
+        }
+    }
+
+    /// Copy another canvas in at (dx, dy), clipped.
+    pub fn blit(&mut self, src: &Canvas, dx: i32, dy: i32) {
+        let d = self.clip(Rect::new(dx, dy, src.w, src.h));
+        if d.w <= 0 || d.h <= 0 {
+            return;
+        }
+        for y in d.y..d.y + d.h {
+            let s = ((y - dy) * src.w + (d.x - dx)) as usize;
+            let o = (y * self.w + d.x) as usize;
+            self.px[o..o + d.w as usize].copy_from_slice(&src.px[s..s + d.w as usize]);
+        }
+    }
+
+    fn corner_cov(dx: i64, dy: i64, rad: i64) -> u32 {
+        let d = isqrt(((dx * 16) * (dx * 16) + (dy * 16) * (dy * 16)) as u64) as i64;
+        (rad * 16 + 8 - d).clamp(0, 16) as u32
+    }
+
+    /// Rounded rectangle: plain fills for the body, anti-aliasing only in the corners.
+    pub fn rrect(&mut self, r: Rect, radius: i32, c: Rgb, a: u32) {
+        let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
+        let fill = |s: &mut Self, rr: Rect| if a >= 255 { s.fill_opaque(rr, c) } else { s.fill(rr, c, a) };
+        fill(self, Rect::new(r.x, r.y + rad, r.w, r.h - 2 * rad));
+        fill(self, Rect::new(r.x + rad, r.y, r.w - 2 * rad, rad));
+        fill(self, Rect::new(r.x + rad, r.y + r.h - rad, r.w - 2 * rad, rad));
+        let corners = [
+            (r.x + rad, r.y + rad, r.x, r.y),
+            (r.x + r.w - rad - 1, r.y + rad, r.x + r.w - rad, r.y),
+            (r.x + rad, r.y + r.h - rad - 1, r.x, r.y + r.h - rad),
+            (r.x + r.w - rad - 1, r.y + r.h - rad - 1, r.x + r.w - rad, r.y + r.h - rad),
+        ];
+        for (cx, cy, x0, y0) in corners {
+            for y in y0..y0 + rad {
+                for x in x0..x0 + rad {
+                    if !self.in_scissor(x, y) {
+                        continue;
+                    }
+                    let cov = Self::corner_cov((x - cx) as i64, (y - cy) as i64, rad as i64);
+                    self.mix(x, y, c, a * cov / 16);
+                }
+            }
+        }
+    }
+
+    /// 1 px anti-aliased outline of a rounded rectangle.
+    pub fn rrect_outline(&mut self, r: Rect, radius: i32, c: Rgb, a: u32) {
+        let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
+        self.fill(Rect::new(r.x + rad, r.y, r.w - 2 * rad, 1), c, a);
+        self.fill(Rect::new(r.x + rad, r.y + r.h - 1, r.w - 2 * rad, 1), c, a);
+        self.fill(Rect::new(r.x, r.y + rad, 1, r.h - 2 * rad), c, a);
+        self.fill(Rect::new(r.x + r.w - 1, r.y + rad, 1, r.h - 2 * rad), c, a);
+        let corners = [
+            (r.x + rad, r.y + rad, r.x, r.y),
+            (r.x + r.w - rad - 1, r.y + rad, r.x + r.w - rad, r.y),
+            (r.x + rad, r.y + r.h - rad - 1, r.x, r.y + r.h - rad),
+            (r.x + r.w - rad - 1, r.y + r.h - rad - 1, r.x + r.w - rad, r.y + r.h - rad),
+        ];
+        for (cx, cy, x0, y0) in corners {
+            for y in y0..y0 + rad {
+                for x in x0..x0 + rad {
+                    if !self.in_scissor(x, y) {
+                        continue;
+                    }
+                    let dx = (x - cx) as i64 * 16;
+                    let dy = (y - cy) as i64 * 16;
+                    let d = isqrt((dx * dx + dy * dy) as u64) as i64;
+                    let off = (d - rad as i64 * 16).abs();
+                    let cov = (16 - off).clamp(0, 16) as u32;
+                    self.mix(x, y, c, a * cov / 16);
+                }
+            }
+        }
+    }
+
+    /// Soft drop shadow drawn as fading outlines around `r` (edges only, so it is cheap).
+    pub fn shadow(&mut self, r: Rect, radius: i32, depth: i32, strength: u32) {
+        for i in 1..=depth {
+            let a = strength * (depth - i + 1) as u32 / (depth as u32 * 2);
+            self.rrect_outline(Rect::new(r.x - i, r.y - i + 2, r.w + 2 * i, r.h + 2 * i), radius + i, 0, a);
+        }
+    }
+
+    /// Text clipped to `max_w`, with an ellipsis when it does not fit. Returns width drawn.
+    pub fn text_fit(&mut self, font: &Font, x: i32, y: i32, text: &str, c: Rgb, max_w: i32) -> i32 {
+        if font.measure(text, 0) <= max_w {
+            return self.text(font, x, y, text, c, 0);
+        }
+        let ell = font.measure("…", 0);
+        let mut end = 0;
+        for (i, ch) in text.char_indices() {
+            let next = i + ch.len_utf8();
+            if font.measure(&text[..next], 0) + ell > max_w {
+                break;
+            }
+            end = next;
+        }
+        let w = self.text(font, x, y, &text[..end], c, 0);
+        w + self.text(font, x + w, y, "…", c, 0)
     }
 
     /// Anti-aliased rounded rectangle (a pill when radius = h/2).
@@ -174,9 +325,14 @@ impl Canvas {
     pub fn text(&mut self, font: &Font, x: i32, y: i32, text: &str, c: Rgb, tracking: i32) -> i32 {
         let mut pen = x;
         for chr in text.chars() {
-            let Some(g) = font.glyph(chr as u32).or_else(|| font.glyph('?' as u32)) else { continue };
+            let Some(g) = font.glyph(chr as u32).or_else(|| font.glyph(0x25A1)).or_else(|| font.glyph('?' as u32)) else { continue };
             let gx = pen + g.bx as i32;
             let gy = y + g.by as i32;
+            let s = self.scissor;
+            if gx >= s.x + s.w || gy >= s.y + s.h || gx + g.w as i32 <= s.x || gy + g.h as i32 <= s.y {
+                pen += g.adv as i32 + tracking;
+                continue;
+            }
             for row in 0..g.h as i32 {
                 for col in 0..g.w as i32 {
                     let cov = g.bitmap[(row * g.w as i32 + col) as usize] as u32;
@@ -255,7 +411,7 @@ impl Font {
         let mut w = 0;
         let mut n = 0;
         for chr in text.chars() {
-            if let Some(g) = self.glyph(chr as u32).or_else(|| self.glyph('?' as u32)) {
+            if let Some(g) = self.glyph(chr as u32).or_else(|| self.glyph(0x25A1)).or_else(|| self.glyph('?' as u32)) {
                 w += g.adv as i32 + tracking;
                 n += 1;
             }
@@ -268,6 +424,10 @@ pub static WORDMARK: Font = Font::new(include_bytes!("../assets/fonts/wordmark.n
 pub static UI: Font = Font::new(include_bytes!("../assets/fonts/ui.nfnt"));
 pub static UI_SMALL: Font = Font::new(include_bytes!("../assets/fonts/ui_medium.nfnt"));
 pub static MONO: Font = Font::new(include_bytes!("../assets/fonts/mono.nfnt"));
+pub static BODY: Font = Font::new(include_bytes!("../assets/fonts/body.nfnt"));
+pub static BOLD: Font = Font::new(include_bytes!("../assets/fonts/bold.nfnt"));
+pub static TITLE: Font = Font::new(include_bytes!("../assets/fonts/title.nfnt"));
+pub static DISPLAY: Font = Font::new(include_bytes!("../assets/fonts/display.nfnt"));
 
 // ---- the physical display --------------------------------------------------------
 
@@ -315,6 +475,19 @@ impl Display {
     /// Copy a region of a full-screen canvas to the display.
     pub fn present(&self, src: &Canvas, r: Rect) {
         let r = src.clip(r);
+        // The GPU (if its driver runs) shows the same pixels: copy them to its surface.
+        crate::devices::display::mirror(src, r);
+        if self.rs == 16 && self.gs == 8 && self.bs == 0 {
+            // Native layout: whole rows at a time.
+            for y in r.y..r.y + r.h {
+                unsafe {
+                    let dst = (self.base.add(y as usize * self.pitch) as *mut u32).add(r.x as usize);
+                    let s = src.px.as_ptr().add((y * src.w + r.x) as usize);
+                    core::ptr::copy_nonoverlapping(s, dst, r.w as usize);
+                }
+            }
+            return;
+        }
         for y in r.y..r.y + r.h {
             let row = unsafe { self.base.add(y as usize * self.pitch) as *mut u32 };
             for x in r.x..r.x + r.w {
@@ -336,7 +509,7 @@ impl Display {
     pub fn text_direct(&self, font: &Font, x: i32, y: i32, text: &str, fg: Rgb, bg: Rgb) {
         let mut pen = x;
         for chr in text.chars() {
-            let Some(g) = font.glyph(chr as u32).or_else(|| font.glyph('?' as u32)) else { continue };
+            let Some(g) = font.glyph(chr as u32).or_else(|| font.glyph(0x25A1)).or_else(|| font.glyph('?' as u32)) else { continue };
             for row in 0..g.h as i32 {
                 let py = y + g.by as i32 + row;
                 if py < 0 || py >= self.h {
@@ -352,6 +525,57 @@ impl Display {
                 }
             }
             pen += g.adv as i32;
+        }
+    }
+}
+
+/// The NOVA pointer: 'X' = outline, '.' = fill.
+pub const POINTER: [&str; 19] = [
+    "X           ",
+    "XX          ",
+    "X.X         ",
+    "X..X        ",
+    "X...X       ",
+    "X....X      ",
+    "X.....X     ",
+    "X......X    ",
+    "X.......X   ",
+    "X........X  ",
+    "X.........X ",
+    "X......XXXXX",
+    "X...X..X    ",
+    "X..XX..X    ",
+    "X.X  X..X   ",
+    "XX   X..X   ",
+    "X     X..X  ",
+    "      X..X  ",
+    "       XX   ",
+];
+pub const POINTER_W: i32 = 12;
+pub const POINTER_H: i32 = 19;
+
+impl Display {
+    /// Draw the pointer straight onto the screen (it is never part of any canvas).
+    pub fn draw_pointer(&self, x: i32, y: i32, outline: Rgb, fill: Rgb) {
+        crate::devices::display::cursor_at(x, y, outline, fill);
+        for (row, line) in POINTER.iter().enumerate() {
+            let py = y + row as i32;
+            if py < 0 || py >= self.h {
+                continue;
+            }
+            let base = unsafe { self.base.add(py as usize * self.pitch) as *mut u32 };
+            for (col, ch) in line.bytes().enumerate() {
+                let px = x + col as i32;
+                if px < 0 || px >= self.w {
+                    continue;
+                }
+                let c = match ch {
+                    b'X' => outline,
+                    b'.' => fill,
+                    _ => continue,
+                };
+                unsafe { base.add(px as usize).write_volatile(self.native(c)) };
+            }
         }
     }
 }

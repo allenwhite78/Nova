@@ -1,0 +1,6 @@
+# hostile: attack suite for the isolation tests. Deliberately granted only `log`.
+name = "hostile"
+version = "0.1.0"
+kind = "app"
+entry = "app.elf"
+capabilities = ["log"]

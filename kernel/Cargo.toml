@@ -12,7 +12,12 @@ test = false
 bench = false
 
 [dependencies]
-# Deliberately none. Every line of NOVA's core is ours to audit.
+# Kept to an absolute minimum and vendored (vendor/crates), see docs/adr/0006.
+# ed25519-compact: Ed25519 verification + SHA-512, zero transitive dependencies.
+ed25519-compact = { version = "=2.6.1", default-features = false }
+# sha2 (RustCrypto): SHA-256 for the NOVA repository, git's sha256 object format (ADR-0023).
+# force-soft: portable code only, never SIMD/SHA-NI (the kernel uses no SSE state).
+sha2 = { version = "=0.10.8", default-features = false, features = ["force-soft"] }
 
 [profile.dev]
 panic = "abort"

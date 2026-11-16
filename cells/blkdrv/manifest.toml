@@ -1,0 +1,10 @@
+# NOVA's disk driver (virtio-blk), sandboxed. The kernel has no disk driver of its own:
+# every sector goes through this cell. It may drive the one disk the kernel lends it,
+# its disk can reach only its own DMA buffers (IOMMU domain), it sleeps on its disk's
+# interrupts, and if it crashes the kernel restarts it and replays the request.
+name = "blkdrv"
+title = "Disk driver (virtio)"
+version = "0.1.0"
+kind = "driver"
+entry = "app.elf"
+capabilities = ["clock", "device"]

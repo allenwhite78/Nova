@@ -1,0 +1,6 @@
+[package]
+name = "rustdemo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "An ordinary std Rust program, unmodified, running on NOVA through WASI"

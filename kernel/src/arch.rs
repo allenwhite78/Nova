@@ -16,8 +16,20 @@ pub unsafe fn inb(port: u16) -> u8 {
 }
 
 #[inline]
+pub unsafe fn outw(port: u16, v: u16) {
+    asm!("out dx, ax", in("dx") port, in("ax") v, options(nomem, nostack, preserves_flags));
+}
+
+#[inline]
 pub unsafe fn outl(port: u16, v: u32) {
     asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags));
+}
+
+#[inline]
+pub unsafe fn inl(port: u16) -> u32 {
+    let v: u32;
+    asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack, preserves_flags));
+    v
 }
 
 /// A short delay for slow legacy devices (writes to an unused POST port).
@@ -90,6 +102,50 @@ pub fn read_cr3() -> u64 {
 }
 
 #[inline]
+pub unsafe fn write_cr3(v: u64) {
+    asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
+#[inline]
+pub fn read_cr4() -> u64 {
+    let v: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+#[inline]
+pub unsafe fn write_cr4(v: u64) {
+    asm!("mov cr4, {}", in(reg) v, options(nostack, preserves_flags));
+}
+
+/// Hardware random number: RDRAND (DRBG output). Retries per Intel guidance.
+pub fn rdrand() -> Option<u64> {
+    for _ in 0..10 {
+        let v: u64;
+        let ok: u8;
+        unsafe { asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
+        if ok != 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Hardware entropy: RDSEED (conditioned entropy source, slower, may underflow).
+pub fn rdseed() -> Option<u64> {
+    for _ in 0..100 {
+        let v: u64;
+        let ok: u8;
+        unsafe { asm!("rdseed {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
+        if ok != 0 {
+            return Some(v);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+#[inline]
 pub unsafe fn invlpg(addr: u64) {
     asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags));
 }
@@ -114,6 +170,7 @@ pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
 }
 
 /// What NOVA learned about the processor during bring-up.
+#[derive(Clone, Copy)]
 pub struct CpuInfo {
     pub vendor: [u8; 12],
     pub brand: [u8; 48],
@@ -121,9 +178,14 @@ pub struct CpuInfo {
     pub smep: bool,
     pub smap: bool,
     pub rdrand: bool,
+    pub rdseed: bool,
+    pub umip: bool,
+    pub pat: bool,
     pub x2apic: bool,
     pub invariant_tsc: bool,
     pub hypervisor: bool,
+    /// Memory protection keys for user pages (PKU).
+    pub pku: bool,
 }
 
 impl CpuInfo {
@@ -147,7 +209,8 @@ pub fn init() -> CpuInfo {
     vendor[8..12].copy_from_slice(&c.to_le_bytes());
 
     let (_, _, ecx1, _) = cpuid(1, 0);
-    let (_, ebx7, _, _) = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
+    let (_, _, _, edx1) = cpuid(1, 0);
+    let (_, ebx7, ecx7, _) = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
     let (max_ext, _, _, _) = cpuid(0x8000_0000, 0);
     let (_, _, _, edx_ext1) = if max_ext >= 0x8000_0001 { cpuid(0x8000_0001, 0) } else { (0, 0, 0, 0) };
     let (_, _, _, edx_ext7) = if max_ext >= 0x8000_0007 { cpuid(0x8000_0007, 0) } else { (0, 0, 0, 0) };
@@ -169,7 +232,11 @@ pub fn init() -> CpuInfo {
             wrmsr(MSR_EFER, rdmsr(MSR_EFER) | (1 << 11));
         }
         // CR0.WP: the kernel must honour read-only pages too.
-        write_cr0(read_cr0() | (1 << 16));
+        // CR0.MP=1, EM=0 + CR4.OSFXSR/OSXMMEXCPT: SSE available to user programs.
+        // (The kernel itself is built soft-float and never touches SIMD state; the
+        // task loader scrubs it on every entry to ring 3 so nothing crosses apps.)
+        write_cr0((read_cr0() | (1 << 16) | (1 << 1)) & !(1 << 2));
+        write_cr4(read_cr4() | (1 << 9) | (1 << 10));
     }
 
     CpuInfo {
@@ -179,8 +246,119 @@ pub fn init() -> CpuInfo {
         smep: ebx7 & (1 << 7) != 0,
         smap: ebx7 & (1 << 20) != 0,
         rdrand: ecx1 & (1 << 30) != 0,
+        rdseed: ebx7 & (1 << 18) != 0,
+        umip: ecx7 & (1 << 2) != 0,
+        pat: edx1 & (1 << 16) != 0,
         x2apic: ecx1 & (1 << 21) != 0,
         invariant_tsc: edx_ext7 & (1 << 8) != 0,
         hypervisor: ecx1 & (1 << 31) != 0,
+        pku: ecx7 & (1 << 3) != 0,
     }
+}
+
+/// One processor feature, in plain words, and what NOVA does with it.
+pub struct Feature {
+    pub name: &'static str,
+    pub what: &'static str,
+    pub present: bool,
+    pub used: &'static str,
+}
+
+/// What this processor can do (CPUID), described for people.
+pub fn features() -> alloc::vec::Vec<Feature> {
+    let (max_leaf, ..) = cpuid(0, 0);
+    let (_, _, c1, d1) = cpuid(1, 0);
+    let (_, b7, c7, _) = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
+    let (max_ext, ..) = cpuid(0x8000_0000, 0);
+    let (_, _, ce1, de1) = if max_ext >= 0x8000_0001 { cpuid(0x8000_0001, 0) } else { (0, 0, 0, 0) };
+    let f = |name, what, present, used| Feature { name, what, present, used };
+    let pk = PKU_ON.load(core::sync::atomic::Ordering::Relaxed);
+    alloc::vec![
+        f("NX", "pages can be marked never-executable", de1 & (1 << 20) != 0, "every data page and stack (W^X)"),
+        f("SMEP", "the kernel can't run user code", b7 & (1 << 7) != 0, "on"),
+        f("SMAP", "the kernel can't touch user memory by accident", b7 & (1 << 20) != 0, "on; user copies are explicit"),
+        f("UMIP", "apps can't read kernel table addresses", c7 & (1 << 2) != 0, "on"),
+        f("PKU", "memory protection keys: 16 colours of memory, switched in ~20 cycles", c7 & (1 << 3) != 0, if pk { "the WebAssembly sandbox: compiled code can't touch the runtime" } else { "off" }),
+        f("RDRAND/RDSEED", "hardware random numbers", c1 & (1 << 30) != 0 || b7 & (1 << 18) != 0, "mixed into the entropy pool"),
+        f("PCID", "address-space tags (cheaper switches)", c1 & (1 << 17) != 0, "not yet"),
+        f("Invariant TSC", "a steady cycle counter", true, "the clock"),
+        f("SSE4.2 / POPCNT", "string and bit-count instructions", c1 & (1 << 20) != 0 && c1 & (1 << 23) != 0, "not yet"),
+        f("LZCNT", "count leading zeros", ce1 & (1 << 5) != 0, "not yet"),
+        f("BMI1/BMI2", "bit-manipulation instructions", b7 & (1 << 3) != 0 && b7 & (1 << 8) != 0, "not yet"),
+        f("AVX2", "256-bit vector maths", b7 & (1 << 5) != 0, "not yet"),
+        f("AVX-512", "512-bit vector maths", b7 & (1 << 16) != 0, "not yet"),
+        f("AES-NI", "AES encryption in hardware", c1 & (1 << 25) != 0, "not yet"),
+        f("SHA", "SHA-1/SHA-256 in hardware", b7 & (1 << 29) != 0, "not yet"),
+        f("x2APIC", "fast interrupt controller access", c1 & (1 << 21) != 0, "not yet"),
+        f("APIC", "local interrupt controller", d1 & (1 << 9) != 0, "tickless timer, device interrupts (MSI/MSI-X)"),
+    ]
+}
+
+/// Protection keys are switched on (CR4.PKE).
+pub static PKU_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turn on memory protection keys for user pages, if the CPU has them.
+pub fn enable_pku(cpu: &CpuInfo) -> bool {
+    if !cpu.pku {
+        return false;
+    }
+    unsafe { write_cr4(read_cr4() | (1 << 22)) };
+    PKU_ON.store(true, core::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// The protection-key rights register (only when PKU is on).
+pub fn rdpkru() -> u32 {
+    if !PKU_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
+    let v: u32;
+    unsafe { core::arch::asm!("rdpkru", out("eax") v, in("ecx") 0u32, lateout("edx") _, options(nomem, nostack)) };
+    v
+}
+
+pub fn wrpkru(v: u32) {
+    if PKU_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        unsafe { core::arch::asm!("wrpkru", in("eax") v, in("ecx") 0u32, in("edx") 0u32, options(nostack)) };
+    }
+}
+
+const MSR_PAT: u32 = 0x277;
+
+/// Reprogram PAT entry 1 (selected by PWT=1) from write-through to write-combining,
+/// so framebuffer pages mapped with PWT get fast streaming writes.
+pub unsafe fn pat_enable_write_combining() {
+    let pat = rdmsr(MSR_PAT);
+    wrmsr(MSR_PAT, (pat & !(0xFF << 8)) | (0x01 << 8));
+}
+
+/// Turn on the supervisor protections. Returns (smep, smap, umip) as actually enabled.
+///  * SMEP: the kernel faults if it ever executes code in a user page.
+///  * SMAP: the kernel faults if it touches user memory outside an explicit stac/clac window.
+///  * UMIP: user code cannot read descriptor-table addresses (SGDT/SIDT/SLDT/SMSW/STR).
+pub fn enable_supervisor_protections(cpu: &CpuInfo) -> (bool, bool, bool) {
+    let mut cr4 = read_cr4();
+    if cpu.smep {
+        cr4 |= 1 << 20;
+    }
+    if cpu.smap {
+        cr4 |= 1 << 21;
+    }
+    if cpu.umip {
+        cr4 |= 1 << 11;
+    }
+    unsafe { write_cr4(cr4) };
+    let now = read_cr4();
+    (now & (1 << 20) != 0, now & (1 << 21) != 0, now & (1 << 11) != 0)
+}
+
+/// Permit kernel access to user pages (SMAP window). Always pair with `clac`.
+#[inline]
+pub unsafe fn stac() {
+    asm!("stac", options(nomem, nostack));
+}
+
+#[inline]
+pub unsafe fn clac() {
+    asm!("clac", options(nomem, nostack));
 }

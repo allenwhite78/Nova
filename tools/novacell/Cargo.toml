@@ -1,0 +1,12 @@
+[package]
+name = "novacell"
+version = "0.2.0"
+edition = "2021"
+publish = false
+description = "Pack, sign, verify and inspect NOVA RAM cells"
+
+[dependencies]
+ed25519-compact = { version = "=2.6.1", default-features = false }
+
+[profile.release]
+opt-level = 2

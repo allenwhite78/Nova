@@ -1,0 +1,8 @@
+# Signals in an unmodified Linux program (linux-apps/lxsignal.c; ADR-0022 N3): handlers,
+# masks, SIGPIPE, an alternate stack, thread-directed signals, siglongjmp, default actions.
+name = "lxsignal-glibc"
+title = "Linux program: lxsignal-glibc"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []

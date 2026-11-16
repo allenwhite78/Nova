@@ -1,0 +1,7 @@
+# An unmodified C program (stdio, stdlib, math) compiled with zig cc for WASI.
+name = "cdemo"
+title = "C demo"
+version = "0.1.0"
+kind = "app"
+entry = "app.wasm"
+capabilities = ["log"]

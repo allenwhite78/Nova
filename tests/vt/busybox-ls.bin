@@ -1,0 +1,71 @@
+total 2124
+drwx------    2 root     root          4096 Nov 16 22:03 [1;34m.[m
+drwxrwxrwt   68 root     root         12288 Nov 16 22:03 [1;34m..[m
+-rw-r--r--    1 root     root          4096 Nov 16 22:03 [0;0m.code.c.swp[m
+-rw-r--r--    1 root     root          4096 Nov 16 22:03 [0;0m.notes.txt.swp[m
+-rw-r--r--    1 root     root             2 Nov 16 22:03 [0;0ma[m
+-rwxr-xr-x    1 root     root             2 Nov 16 22:03 [1;32mb.sh[m
+-rwxr-xr-x    1 root     root       2124608 Nov 16 22:03 [1;32mbusybox[m
+-rw-r--r--    1 root     root             2 Nov 16 22:03 [0;0mc.txt[m
+-rw-r--r--    1 root     root            76 Nov 16 22:03 [0;0mcode.c[m
+-rw-r--r--    1 root     root          5831 Nov 16 22:03 [0;0mnotes.txt[m
+[1;32m2to3-3.11[m
+[1;36mX11[m
+[1;32mXvfb[m
+[1;32m[[m
+[1;36maclocal[m
+[1;32maclocal-1.16[m
+[1;32mactivate-global-python-argcomplete[m
+[1;32macyclic[m
+[1;32madd-apt-repository[m
+[1;32maddpart[m
+[1;36maddr2line[m
+[1;32mafm2pl[m
+[1;32mafm2tfm[m
+[1;32mage[m
+[1;32mage-keygen[m
+[1;32maleph[m
+[1;32mambiguous_words[m
+[1;36mamdgpu-arch-18[m
+[1;36mamstex[m
+[1;32mamuFormat.sh[m
+[1;36manalyze-build-18[m
+[1;36manimate[m
+[1;36manimate-im6[m
+[1;32manimate-im6.q16[m
+[1;32mapt[m
+[1;36mapt-add-repository[m
+[1;32mapt-cache[m
+[1;32mapt-cdrom[m
+[1;32mapt-config[m
+[1;32mapt-get[m
+[1;32mapt-key[m
+[1;32mapt-mark[m
+[1;36mar[m
+[1;32march[m
+[1;36mas[m
+[1;36masan_symbolize[m
+[1;32masan_symbolize-18[m
+[1;36mauthorindex[m
+[1;32mautoconf[m
+[1;32mautoheader[m
+[1;32mautom4te[m
+[1;36mautomake[m
+[1;32mautomake-1.16[m
+[1;32mautoreconf[m
+[1;32mautoscan[m
+[1;32mautosp[m
+[1;32mautoupdate[m
+[1;36mawk[m
+[1;32maxohelp[m
+[1;32mb2sum[m
+[1;32mbase32[m
+[1;32mbase64[m
+[1;32mbasename[m
+[1;32mbasenc[m
+[1;32mbash[m
+[1;32mbashbug[m
+[1;32mbc[m
+[1;32mbcomps[m
+[1;32mbdftopcf[m
+[1;32mbdftruncate[m

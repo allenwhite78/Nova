@@ -1,0 +1,10 @@
+# Ubuntu's own /usr/bin/echo (GNU coreutils, dynamically linked against glibc), copied from the
+# build machine by `make linux-apps` and run unmodified through NOVA's Linux personality
+# (ADR-0021). A test fixture, not part of NOVA (GPL-3.0; not redistributed).
+name = "ubuntu-echo"
+title = "Ubuntu echo"
+version = "host"
+abi = "linux"
+entry = "app.elf"
+args = "Hello from Ubuntu's echo, running on NOVA"
+capabilities = []

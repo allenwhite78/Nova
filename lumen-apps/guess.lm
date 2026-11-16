@@ -1,0 +1,46 @@
+# Guess the number: buttons made in a loop, game state, and keys.
+app "Guess" needs window, random
+
+state secret = 0
+state low = 1
+state high = 100
+state tries = 0
+state message = "I'm thinking of a number from 1 to 100."
+
+fn start() {
+  secret = random(100) + 1
+  low = 1
+  high = 100
+  tries = 0
+  message = "I'm thinking of a number from 1 to 100."
+  return 0
+}
+
+fn guess(n) {
+  tries = tries + 1
+  if n == secret {
+    message = "Yes! It was {secret}. {tries} tries."
+  } else if n < secret {
+    low = max(low, n + 1)
+    message = "Higher than {n}."
+  } else {
+    high = min(high, n - 1)
+    message = "Lower than {n}."
+  }
+  return 0
+}
+
+main { start() }
+
+view {
+  title "Guess"
+  display if low == high { "{low}" } else { "{low} … {high}" }
+  text message
+  row {
+    for k in 0..5 {
+      button "{low + (high - low) * k / 4}" { guess(low + (high - low) * k / 4) }
+    }
+  }
+  row { wide "New game" { start() } }
+  status "Try the middle: halving finds it in 7 tries."
+}

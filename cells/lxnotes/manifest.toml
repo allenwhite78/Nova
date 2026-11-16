@@ -1,0 +1,9 @@
+# An unmodified, statically linked Linux program (linux-apps/lxnotes.c) that keeps files in
+# its home folder. With the `store` capability, NOVA gives it a private writable /home on the
+# NOVA store (namespace linux:lxnotes), separate from every other app's (ADR-0021).
+name = "lxnotes"
+title = "Linux program: lxnotes"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = ["store"]

@@ -1,0 +1,9 @@
+# An unmodified, statically linked Linux program (built from linux-apps/), run through
+# NOVA's Linux personality (ADR-0021). No NOVA capabilities: it can print, compute and read
+# its own cell's files under /cell, and nothing else.
+name = "lxsieve"
+title = "Linux program: lxsieve"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []

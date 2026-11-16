@@ -1,0 +1,9 @@
+# NOVA's sound driver (Intel HD Audio, also the HDMI/DisplayPort audio of NVIDIA and AMD
+# graphics cards), sandboxed: one controller, DMA only into its own sound ring (IOMMU),
+# MSI interrupts routed by the kernel, restarted if it crashes.
+name = "hdadrv"
+title = "Sound driver (HD Audio)"
+version = "0.1.0"
+kind = "driver"
+entry = "app.elf"
+capabilities = ["clock", "device"]

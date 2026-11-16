@@ -53,3 +53,21 @@ pub fn now_us() -> u64 {
 pub fn tsc_mhz() -> u64 {
     TSC_PER_US.load(Ordering::Relaxed)
 }
+
+static IDLE_TSC: AtomicU64 = AtomicU64::new(0);
+
+/// Record TSC ticks the CPU spent halted (idle loop), for CPU-load accounting.
+pub fn add_idle(tsc: u64) {
+    IDLE_TSC.fetch_add(tsc, Ordering::Relaxed);
+}
+
+/// (total TSC since boot, idle TSC since boot)
+pub fn cpu_counters() -> (u64, u64) {
+    (crate::arch::rdtsc().saturating_sub(BOOT_TSC.load(Ordering::Relaxed)), IDLE_TSC.load(Ordering::Relaxed))
+}
+
+/// Wall-clock seconds (Unix time) if the firmware supplied a boot date.
+pub fn unix_now() -> Option<i64> {
+    let boot = crate::facts().boot_unix_time;
+    if boot <= 0 { None } else { Some(boot + (now_us() / 1_000_000) as i64) }
+}

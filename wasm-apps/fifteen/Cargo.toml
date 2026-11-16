@@ -1,0 +1,18 @@
+[package]
+name = "fifteen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The fifteen puzzle: a windowed NOVA app written as a WebAssembly module (no WASI, NOVA API only)"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

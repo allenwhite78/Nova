@@ -1,0 +1,9 @@
+# The WebAssembly runtime. The kernel starts this program for every cell that contains
+# app.wasm, and gives it that cell's capabilities, never its own.
+# Run directly ("run wasm"), it runs its self-test, which needs only "log".
+name = "wasm"
+title = "WebAssembly runtime"
+version = "0.1.0"
+kind = "runtime"
+entry = "app.elf"
+capabilities = ["log"]

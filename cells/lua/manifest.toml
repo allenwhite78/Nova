@@ -1,0 +1,9 @@
+# Lua 5.4 (PUC-Rio, MIT licence; vendored in linux-apps/lua54/), the unmodified interpreter
+# built as a static Linux program and run through NOVA's Linux personality (ADR-0021).
+name = "lua"
+title = "Lua 5.4 (Linux program)"
+version = "5.4.8"
+abi = "linux"
+entry = "app.elf"
+args = "/cell/tests.lua"
+capabilities = []
