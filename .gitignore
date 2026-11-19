@@ -17,3 +17,4 @@ tools/vtcheck/target/
 /linux-apps/prebuilt/node
 # The throw-away TLS test fixture is public on purpose (tests/tls/README.md).
 !tests/tls/server.key
+tools/webcheck/target/
