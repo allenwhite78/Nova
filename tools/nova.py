@@ -99,7 +99,8 @@ def pid() -> int | None:
 
 def boot(window: bool = False, memory: int = 512, timeout: float = 120.0, provision: bool = True,
          disks: list | None = None, iommu: bool = True, quarantine: bool = True, replay: bool = True, usbgate: bool = True, pku: bool = True,
-         netpolicy: bool = True, big: bool = False, repoverify: bool = True, termturn: bool = True, claude: bool = False) -> dict:
+         netpolicy: bool = True, big: bool = False, repoverify: bool = True, termturn: bool = True, claude: bool = False, lxtrace: bool = False,
+         cdrom: bool = True) -> dict:
     """Start NOVA in QEMU and wait until the kernel reports ready.
 
     A fresh 256-bit agent key is generated for every boot and passed to NOVA via
@@ -127,7 +128,7 @@ def boot(window: bool = False, memory: int = 512, timeout: float = 120.0, provis
         "-m", f"{memory}M",
         "-drive", f"if=pflash,format=raw,readonly=on,file={_first(OVMF_CODE_CANDIDATES, 'NOVA_OVMF_CODE')}",
         "-drive", f"if=pflash,format=raw,file={vars_copy}",
-        "-cdrom", str(BUILD / "nova-claude.iso" if claude else BUILD / "nova-big.iso" if big else ISO),
+        *(["-cdrom", str(BUILD / "nova-claude.iso" if claude else BUILD / "nova-big.iso" if big else ISO)] if cdrom else []),
         "-serial", f"file:{SERIAL}",
         "-chardev", f"socket,id=agent,path={AGENT_SOCK},server=on,wait=off",
         "-serial", "chardev:agent",
@@ -169,6 +170,9 @@ def boot(window: bool = False, memory: int = 512, timeout: float = 120.0, provis
     if not termturn:
         # Negative control: a terminal session keeps the CPU until it waits (ADR-0024).
         cmd += ["-fw_cfg", "name=opt/nova/termturn,string=off"]
+    if lxtrace:
+        # Diagnosis: a Linux program's logged system calls go to the log when it ends.
+        cmd += ["-fw_cfg", "name=opt/nova/lxtrace,string=on"]
     if not repoverify:
         # Negative control: repository objects served without re-hashing them.
         cmd += ["-fw_cfg", "name=opt/nova/repoverify,string=off"]
@@ -197,7 +201,9 @@ def boot(window: bool = False, memory: int = 512, timeout: float = 120.0, provis
         elif kind == "sata":
             cmd += ["-device", f"ide-hd,drive=nd{i},bus=ide.{[0, 1, 3, 4, 5][i % 5]}"]  # ide.2 holds the CD
         else:
-            cmd += ["-device", f"virtio-blk-pci,drive=nd{i},disable-legacy=on,disable-modern=off,iommu_platform=on"]
+            # Without the CD, the first disk is what the firmware boots (NOVA installed on it).
+            boot_from = ",bootindex=0" if not cdrom and i == 0 else ""
+            cmd += ["-device", f"virtio-blk-pci,drive=nd{i},disable-legacy=on,disable-modern=off,iommu_platform=on{boot_from}"]
     if not window:
         cmd += ["-display", "none"]
     t0 = time.monotonic()
@@ -1380,6 +1386,234 @@ def _repo(check):
     check("negative control: with object checks off, the tampered commit is served as if nothing happened (so the check above tests the protection)",
           len(served.get("commits", [])) >= 1, "served without complaint")
     stop()
+
+
+def _install(check):
+    """ADR-0027: NOVA installed on a disk of its own (its own boot partition and store), booted
+    from it with no CD; on a shared disk, every other partition stays byte-for-byte the same."""
+    import mkdisk
+    esp = (BUILD / "esp.img").read_bytes()
+    lone = str(RUN / "install-lone.img")
+    shared = str(RUN / "install-shared.img")
+    mkdisk.blank(lone, mib=512)
+    mkdisk.multi(shared, mib=768)
+    before = mkdisk.hashes(shared)
+    try:
+        boot(disks=[lone, shared])
+        plan = agent("install-plan disk0")
+        try:
+            agent("install disk0 deadbeef")
+            wrong = "installed"
+        except NovaError as e:
+            wrong = str(e)
+        r = agent(f"install disk0 {plan['fingerprint']}")
+        check("NOVA installs on an empty disk: a partition table, its own boot partition (the signed image) and its store",
+              plan["blank_disk"] and "NOVA boot partition" in r["installed"] and "fingerprint does not match" in wrong,
+              f"boot {plan['boot']['size']}, store {plan['store']['size']}")
+        p2 = agent("install-plan disk1 64")
+        r2 = agent(f"install disk1 {p2['fingerprint']} 64")
+        stop()
+        _, lparts = mkdisk.read_gpt(lone)
+        boot_part = next((p for p in lparts if p["type"] == "EFI System"), None)
+        with open(lone, "rb") as f:
+            f.seek(boot_part["first"] * 512 if boot_part else 0)
+            on_disk = f.read(len(esp))
+        check("the boot partition holds exactly the signed image, byte for byte (read from the host)",
+              boot_part is not None and on_disk == esp and len(lparts) == 2, f"{len(esp) >> 20} MiB, {len(lparts)} partitions")
+        after = mkdisk.hashes(shared)
+        _, sparts = mkdisk.read_gpt(shared)
+        check("on a disk shared with Windows and Linux, NOVA adds its two partitions in free space; every other partition is byte-for-byte unchanged (SHA-256)",
+              all(after.get(k) == v for k, v in before.items()) and len(sparts) == len(before) + 2 and "NOVA boot partition" in r2["installed"],
+              f"{len(before)} partitions unchanged, {len(sparts) - len(before)} added")
+        # Booted from the installed disk alone: no CD at all.
+        boot(disks=[lone], cdrom=False, timeout=300)
+        cells = agent("cells")
+        st = agent("store")
+        try:
+            agent("install-plan disk0")
+            again = "offered"
+        except NovaError as e:
+            again = str(e)
+        check("NOVA starts from its own disk with no CD in the machine, verifies its cells and uses the store on that disk",
+              len(cells.get("cells", [])) > 20 and st.get("disk") == "disk0" and "no installer image" in again,
+              f"{len(cells.get('cells', []))} cells, store on {st.get('disk')}")
+        stop()
+    finally:
+        stop()
+
+
+def _netconfig(check):
+    """ADR-0026: the owner's network settings: DHCP or a static address, router and name
+    server, applied by the network service, kept on the store, refused when malformed."""
+    import http.server, socketserver, tempfile, threading
+    import mkdisk
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "hello.txt").write_text("Hello from the host, NOVA.\n")
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a, **k):
+                super().__init__(*a, directory=d, **k)
+
+            def log_message(self, *a):
+                pass
+
+        socketserver.ThreadingTCPServer.allow_reuse_address = True
+        web = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Quiet)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        port = web.server_address[1]
+
+        def fetch():
+            try:
+                r = agent(f"net-fetch 10.0.2.2 {port} /hello.txt", timeout=60)
+                return "Hello from the host" in r["body"]
+            except NovaError:
+                return False
+
+        def tryset(t):
+            try:
+                return agent(f"net-set {t}")
+            except NovaError as e:
+                return str(e)
+        try:
+            disk = str(RUN / "net-store.img")
+            mkdisk.blank(disk)
+            boot(disks=[disk])
+            plan = agent("disk-plan disk0 64")
+            agent(f"disk-create disk0 {plan['fingerprint']} 64")
+            fetch()
+            n0 = agent("net")
+            check("by default the address comes from the network (DHCP)", n0["mode"] == "dhcp" and n0["address"] == "10.0.2.15" and n0["prefix"] == 24 and fetch(),
+                  f"{n0['address']}/{n0['prefix']} via {n0['router']}, name server {n0['name_server']}")
+            r = tryset("static 10.0.2.77/24 10.0.2.2 10.0.2.3")
+            n1 = agent("net")
+            check("the owner sets a static address, router and name server: the service uses them, and the network works",
+                  isinstance(r, dict) and n1["mode"] == "static" and n1["address"] == "10.0.2.77" and n1["router"] == "10.0.2.2" and n1["name_server"] == "10.0.2.3" and fetch(),
+                  f"{n1['address']}/{n1['prefix']} via {n1['router']}")
+            bad = [tryset(t) for t in ("static 10.0.2.77/24 10.0.3.1 10.0.2.3", "static 10.0.2.0/24 10.0.2.2 10.0.2.3", "static 10.0.2.77/33 10.0.2.2 10.0.2.3",
+                                        "static 300.0.2.77/24 10.0.2.2 10.0.2.3", "static 10.0.2.77/24 10.0.2.2", "static 127.0.0.5/8 127.0.0.1 10.0.2.3",
+                                        "static 10.0.2.77/24 10.0.2.2 10.0.2.3; reboot", "static " + "1" * 200)]
+            n2 = agent("net")
+            check("malformed or impossible settings are refused and change nothing (router outside the network, network address, bad prefix, loopback, junk)",
+                  all(isinstance(b, str) for b in bad) and n2["address"] == "10.0.2.77" and agent("net")["saved"] == "static 10.0.2.77/24 10.0.2.2 10.0.2.3", f"{len(bad)} refused")
+            r = tryset("static 10.0.9.50/24 10.0.9.1 10.0.2.3")
+            check("negative control: a static address on the wrong network is used as given, and then nothing is reachable",
+                  isinstance(r, dict) and agent("net")["address"] == "10.0.9.50" and not fetch())
+            tryset("static 10.0.2.77/24 10.0.2.2 10.0.2.3")
+            stop()
+            boot(disks=[disk])
+            fetch()
+            n3 = agent("net")
+            stage = next((x for x in agent("trace")["stages"] if x["stage"] == "network"), {})
+            check("the settings are kept on the store and applied at the next start", n3["mode"] == "static" and n3["address"] == "10.0.2.77" and fetch(),
+                  stage.get("detail", "")[-80:])
+            t = agent("launch terminal")["window"]
+            agent(f"type {t} network\\n")
+            time.sleep(2)
+            shown = next((x["content"] for x in agent("windows")["windows"] if x["id"] == t), "")
+            agent(f"type {t} network dhcp\\n")
+            time.sleep(4)
+            fetch()
+            n4 = agent("net")
+            check("NOVA's Terminal shows the settings and changes them (`network`, `network dhcp`)",
+                  "fixed address (owner)" in shown and "10.0.2.77/24" in shown and n4["mode"] == "dhcp" and n4["address"] == "10.0.2.15" and agent("net")["saved"] == "dhcp" and fetch(),
+                  f"back to {n4['address']} by DHCP")
+        finally:
+            web.shutdown()
+            stop()
+
+
+def _claude(check):
+    """ADR-0025: the real Claude Code in a cell, against the fake API (tools/fakeapi.py), with
+    the key typed into NOVA's own prompt. Runs only where `make claude-code` downloaded it."""
+    import json as _json, re, tempfile
+    if not (BUILD / "thirdparty" / "claude" / "app.elf").exists() or not (BUILD / "nova-claude.iso").exists():
+        check("Claude Code checks: skipped (run `make claude-code` and `make iso` to download and include it)", True)
+        return
+    import mkdisk
+    key = "sk-ant-fake-test-key-0123456789"
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "api.jsonl"
+        api = subprocess.Popen([sys.executable, str(ROOT / "tools" / "fakeapi.py"), "18800", str(log), key])
+        try:
+            disk = str(RUN / "claude-store.img")
+            mkdisk.blank(disk)
+            boot(claude=True, memory=4096, timeout=600, disks=[disk])
+            plan = agent("disk-plan disk0 64")
+            agent(f"disk-create disk0 {plan['fingerprint']} 64")
+            w = agent("launch claude-test")["window"]
+            prompt = _term_wait(w, "NOVA asks the owner for ANTHROPIC_API_KEY", 30)
+            agent(f"term-send {w} {key[:12]}")
+            screenshot(BUILD / "screenshots" / "claude-key-prompt.png")
+            agent(f"term-send {w} {key[12:]}")
+            typed = _term(w)
+            agent(f"term-send {w} \\r")
+            check("NOVA asks for the key in its own prompt before Claude Code starts; the window shows only how many characters were typed",
+                  "NOVA asks the owner for ANTHROPIC_API_KEY" in prompt and "running pid" not in prompt and f"{len(key)} characters entered" in typed and key not in typed,
+                  typed.splitlines()[0][:120] if typed else "no window")
+            c = _term_wait(w, "trust", 300)
+            agent(f"term-send {w} \\e[B")
+            time.sleep(4)
+            agent(f"term-send {w} \\r")
+            c2 = _term_wait(w, "Do you want to use this API key", 300)
+            agent(f"term-send {w} \\e[A")
+            time.sleep(4)
+            agent(f"term-send {w} \\r")
+            main = _term_wait(w, "auto mode on", 300)
+            check("Claude Code (unmodified, JIT off) starts on NOVA and draws its screens: trust, API key, the prompt",
+                  "trust" in c and "Do you want to use this API key" in c2 and "Claude Code v" in main and "API Usage Billing" in main,
+                  re.sub(r"\s+", " ", main)[:160])
+            time.sleep(8)
+            agent(f"term-send {w} hello there")
+            time.sleep(5)
+            agent(f"term-send {w} \\r")
+            reply = _term_wait(w, "Hello from the fake API", 400)
+            reqs = [_json.loads(l) for l in log.read_text().splitlines() if l.strip()]
+            msgs = [r for r in reqs if r.get("path", "").startswith("/v1/messages")]
+            check("a typed message reaches the API with the owner's key and the streamed reply is shown",
+                  "Hello from the fake API. You said: hello there" in reply and msgs and all(r["key_ok"] for r in msgs),
+                  f"{len(msgs)} requests, keys ok: {all(r['key_ok'] for r in msgs) if msgs else None}")
+            time.sleep(5)
+            agent(f"term-send {w} please run: echo nova-$((6*7))")
+            time.sleep(5)
+            agent(f"term-send {w} \\r")
+            tool = _term_wait(w, "The command printed", 900)
+            reqs = [_json.loads(l) for l in log.read_text().splitlines() if l.strip()]
+            results = [t for r in reqs for t in r.get("tool_results", [])]
+            check("Claude Code's Bash tool runs a command in bash on NOVA and sends back its output",
+                  any("nova-42" in t for t in results) and "nova-42" in tool, (results or ["no tool result"])[-1][:120])
+            audit = "\n".join(serial_log(4000).splitlines())
+            check("the key never reaches the log or the audit trail (typed text is audited as its length)",
+                  key not in audit and key[:12] not in audit and key not in agent("windows")["windows"].__repr__() and "[12 characters]" in audit)
+            home = agent("store-read claude-test .claude.json")["text"]
+            check("the key is not written into Claude's folder by NOVA (only Claude's own note of its last characters)",
+                  key not in home and '"hasCompletedOnboarding": true' in home, f"{len(home)} bytes")
+            agent(f"close {w}")
+            time.sleep(2)
+            w2 = agent("launch claude-test")["window"]
+            again = _term_wait(w2, "trust", 300)
+            check("the key is kept: Claude Code starts again without NOVA asking", "NOVA asks" not in again and "running pid" in again, again.splitlines()[0][:100])
+            agent(f"close {w2}")
+            time.sleep(2)
+            w3 = agent("launch claude")["window"]
+            other = _term_wait(w3, "NOVA asks the owner", 30)
+            check("another cell (the real `claude`) does not get claude-test's key: NOVA asks for its own",
+                  "NOVA asks the owner for ANTHROPIC_API_KEY" in other, other[:100])
+            agent(f"term-send {w3} \\e")
+            agent(f"close {w3}")
+            # The owner takes the key back in NOVA's Terminal; Claude Code asks again.
+            t = agent("launch terminal")["window"]
+            agent(f"type {t} forget-secret claude-test\\n")
+            time.sleep(1)
+            said = json.dumps(agent("windows"))
+            agent(f"close {t}")
+            w4 = agent("launch claude-test")["window"]
+            asked = _term_wait(w4, "NOVA asks the owner", 30)
+            check("`forget-secret` in NOVA's Terminal takes the key back: the app asks again",
+                  "forgot the secret for 'claude-test'" in said and "NOVA asks the owner for ANTHROPIC_API_KEY" in asked, asked[:100])
+            agent(f"close {w4}")
+        finally:
+            api.kill()
+            stop()
 
 
 def _node(check):
@@ -2601,12 +2835,18 @@ def test() -> dict:
     _sound(check)
     section("Linux programs: unmodified binaries, compared with real Linux")
     _network(check)
+    _netconfig(check)
     _linux(check)
     _terminal(check)
     _repo(check)
     _node(check)
+    section("Claude Code in a cell (ADR-0025)")
+    _claude(check)
     section("USB: plug in and it works; a new keyboard proves a person is there")
     _usb(check)
+
+    section("Installing NOVA on a disk (ADR-0027)")
+    _install(check)
 
     section("Locked by default")
     boot(provision=False)

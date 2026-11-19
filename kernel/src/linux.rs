@@ -45,6 +45,10 @@ pub struct Linux {
     recent: alloc::collections::VecDeque<(u16, u64, u64, i64)>,
     /// Calls that failed: (number, errno) → (times, first arguments).
     failed: alloc::collections::BTreeMap<(u16, i64), (u32, u64, u64, String)>,
+    /// The first system calls of the program (number, result), for comparing start-up with Linux.
+    first: Vec<(u16, i64, String, u32)>,
+    /// Private-folder files a dead child process changed, still to be saved (`take_unsaved`).
+    unsaved: Vec<(String, Vec<u8>)>,
     /// The path of an open that finishes later (on the store), for /proc/self/fd/N.
     pending_path: Option<String>,
     pipes: Vec<Option<Pipe>>,
@@ -182,6 +186,9 @@ struct PInfo {
     /// Process group and session (the terminal signals its foreground group).
     pgid: u32,
     sid: u32,
+    /// The program it runs since an execve (None: the cell's own), and the path it was run
+    /// by: what /proc/self/exe names and runs.
+    exe: Option<(&'static [u8], String)>,
 }
 
 const MAX_PROCS: usize = 16;
@@ -190,21 +197,38 @@ const MAX_PROCS: usize = 16;
 enum Wait {
     Ready,
     /// futex wait on `addr` for wake-ups matching `bits`; `until` 0 = no timeout.
-    Futex { addr: u64, bits: u32, until: u64 },
-    Sleep { until: u64 },
+    Futex {
+        addr: u64,
+        bits: u32,
+        until: u64,
+    },
+    Sleep {
+        until: u64,
+    },
     /// Blocked in system call `nr`, which runs again when `cond` holds; at `until` (if not
     /// 0) it returns 0 instead (a timeout).
-    Restart { cond: Cond, until: u64, nr: u64 },
+    Restart {
+        cond: Cond,
+        until: u64,
+        nr: u64,
+    },
     /// fork/vfork: until child process `child` runs another program or ends; then the call
     /// returns its pid.
-    Vfork { child: usize },
+    Vfork {
+        child: usize,
+    },
     Exited,
 }
 
 /// What `activate` does next after a thread gave up the CPU.
 pub enum Next {
     /// `switch_at`: when to take the CPU back (a time slice, or the next sleeper's wake-up); 0 never.
-    Run { ctx: Ctx, fs_base: u64, switch_at: u64, space: Space },
+    Run {
+        ctx: Ctx,
+        fs_base: u64,
+        switch_at: u64,
+        space: Space,
+    },
     Idle(u64),
     Deadlock,
     /// A signal's default action ended the program.
@@ -230,7 +254,14 @@ pub const LOADER_BIAS: u64 = 0x0000_5F00_0000_0000;
 
 /// The runtime cell's copy of a library path like /lib/x86_64-linux-gnu/libc.so.6.
 pub fn runtime_file(path: &str) -> Option<&'static [u8]> {
-    const DIRS: [&str; 6] = ["/lib/x86_64-linux-gnu/", "/usr/lib/x86_64-linux-gnu/", "/lib64/", "/usr/lib64/", "/lib/", "/usr/lib/"];
+    const DIRS: [&str; 6] = [
+        "/lib/x86_64-linux-gnu/",
+        "/usr/lib/x86_64-linux-gnu/",
+        "/lib64/",
+        "/usr/lib64/",
+        "/lib/",
+        "/usr/lib/",
+    ];
     let base = DIRS.iter().find_map(|d| path.strip_prefix(d))?;
     if base.is_empty() || base.contains('/') || base == "manifest.toml" {
         return None;
@@ -243,7 +274,9 @@ struct File {
     pos: usize,
     kind: Kind,
     /// A file in the app's private folder (/home), held in memory while open.
-    home: Option<Home>,
+    /// A private-folder file's contents: shared by every descriptor dup'd from one open
+    /// (Linux's open file description), so `> file 2>&1` writes one file.
+    home: Option<HomeRef>,
     /// A TCP socket (apps whose manifest lists network hosts, ADR-0022 N2).
     sock: Option<Sock>,
     /// A file in the family's private /tmp: its path there.
@@ -256,10 +289,14 @@ struct File {
     cloexec: bool,
     /// The path it was opened by (for /proc/self/fd/N).
     path: String,
+    /// eventfd: writes so far (each is a new event for edge-triggered epoll).
+    gen: u64,
 }
 
 /// A pipe between threads of one program (there are no other processes to share it with).
 struct Pipe {
+    /// Writes and reads so far (new events for edge-triggered epoll).
+    gen: u64,
     buf: alloc::collections::VecDeque<u8>,
     readers: u32,
     writers: u32,
@@ -274,20 +311,29 @@ const DIR_BASE: usize = 1024;
 struct Epoll {
     /// (fd, events wanted, the program's data word)
     items: Vec<(u64, u32, u64)>,
+    /// Edge-triggered items (EPOLLET): what was last seen (events, the source's event count);
+    /// such an item is reported only when that changes, as Linux reports only new events.
+    seen: alloc::collections::BTreeMap<u64, (u32, u64)>,
 }
 
 /// What a thread blocked in a call that will be restarted waits for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Cond {
     Readable(u64),
     Writable(u64),
     Epoll(u64),
     /// wait4: a child (any if None) of process `of` has ended.
-    Child { of: usize, pid: Option<u32> },
+    Child {
+        of: usize,
+        pid: Option<u32>,
+    },
     /// pause: only a signal ends the wait.
     Never,
     /// poll: any of these descriptors (bit n = fd n) readable / writable, or in error.
-    Fds { r: u64, w: u64 },
+    Fds {
+        r: u64,
+        w: u64,
+    },
 }
 
 struct Sock {
@@ -300,12 +346,20 @@ struct Sock {
     ready: (bool, bool, i16),
 }
 
+type HomeRef = alloc::sync::Arc<crate::sync::SpinLock<Home>>;
+
+fn home_ref(h: Home) -> Option<HomeRef> {
+    Some(alloc::sync::Arc::new(crate::sync::SpinLock::new(h)))
+}
+
 struct Home {
     key: String,
     buf: Vec<u8>,
     dirty: bool,
     writable: bool,
     append: bool,
+    /// The file position, shared like the rest (Linux keeps it in the open file description).
+    pos: usize,
 }
 
 /// A directory listing being read with getdents64.
@@ -317,55 +371,168 @@ struct Dir {
 }
 
 impl File {
-    fn bytes(&self) -> &[u8] {
+    /// Its contents, lent to `f`.
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         match &self.home {
-            Some(h) => &h.buf,
-            None => self.data,
+            Some(h) => f(&h.lock().buf),
+            None => f(self.data),
         }
+    }
+    fn size(&self) -> usize {
+        self.with_bytes(|b| b.len())
+    }
+    fn home_key(&self) -> Option<String> {
+        self.home.as_ref().map(|h| h.lock().key.clone())
     }
     /// A small read-only file NOVA writes for the program (/etc/hosts and the like).
     fn generated(text: String) -> File {
-        File { home: Some(Home { key: String::new(), buf: text.into_bytes(), dirty: false, writable: false, append: false }), ..File::plain(&[], Kind::Home) }
+        File {
+            home: home_ref(Home {
+                key: String::new(),
+                buf: text.into_bytes(),
+                dirty: false,
+                writable: false,
+                append: false,
+                pos: 0,
+            }),
+            ..File::plain(&[], Kind::Home)
+        }
     }
     fn plain(data: &'static [u8], kind: Kind) -> File {
-        File { data, pos: 0, kind, home: None, sock: None, tkey: String::new(), count: 0, nonblock: false, semaphore: false, cloexec: false, path: String::new() }
+        File {
+            data,
+            pos: 0,
+            kind,
+            home: None,
+            sock: None,
+            tkey: String::new(),
+            count: 0,
+            nonblock: false,
+            semaphore: false,
+            cloexec: false,
+            path: String::new(),
+            gen: 0,
+        }
     }
 }
 
 /// Work a Linux call does after the process table is unlocked (it reaches the NOVA store,
 /// which may run the disk driver).
 pub enum Later {
-    Open { key: String, flags: u64 },
-    Flush { key: String, data: Vec<u8> },
-    Unlink { key: String },
-    Rename { from: String, to: String },
+    Open {
+        key: String,
+        flags: u64,
+    },
+    Flush {
+        key: String,
+        data: Vec<u8>,
+    },
+    Unlink {
+        key: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    /// A folder in the private folder: made (`Mkdir`) or removed if empty (`Rmdir`).
+    Mkdir {
+        key: String,
+    },
+    Rmdir {
+        key: String,
+    },
+    /// utimensat: set a private-folder entry's modification time (ns since 1970).
+    Touch {
+        key: String,
+        t: i64,
+    },
+    /// dup2/dup3 onto the last descriptor of a changed private-folder file: save it first.
+    FlushDup {
+        key: String,
+        data: Vec<u8>,
+        old: u64,
+        new: u64,
+        cloexec: bool,
+    },
+    /// link(): the store has no hard links, so the new name gets a copy (what programs
+    /// that write a temporary file and link it into place need).
+    Link {
+        from: String,
+        to: String,
+    },
     /// `statx`: answer in statx's layout.
-    Stat { key: String, buf: u64, statx: bool },
-    List { prefix: String },
+    Stat {
+        key: String,
+        buf: u64,
+        statx: bool,
+    },
+    List {
+        prefix: String,
+    },
     // Network: the kernel reaches the network service cell (nested), so unlocked.
-    Connect { fd: u64, host: String, port: u16, nonblock: bool },
-    Send { conn: net::Conn, data: Vec<u8>, nonblock: bool },
-    Recv { conn: net::Conn, max: usize, buf: u64, nonblock: bool },
-    Close { conn: net::Conn },
+    Connect {
+        fd: u64,
+        host: String,
+        port: u16,
+        nonblock: bool,
+    },
+    Send {
+        conn: net::Conn,
+        data: Vec<u8>,
+        nonblock: bool,
+    },
+    Recv {
+        conn: net::Conn,
+        max: usize,
+        buf: u64,
+        nonblock: bool,
+    },
+    Close {
+        conn: net::Conn,
+    },
     /// poll: (index in the pollfd array, socket, wanted events); `ready` = revents already
     /// known for the non-socket entries.
-    Poll { fds: Vec<(usize, Option<net::Conn>, i16)>, ready: Vec<(usize, i16)>, ptr: u64, timeout_us: Option<u64> },
+    Poll {
+        fds: Vec<(usize, Option<net::Conn>, i16)>,
+        ready: Vec<(usize, i16)>,
+        ptr: u64,
+        timeout_us: Option<u64>,
+    },
     /// The NOVA repository (ADR-0023): read a log or a file / push the home folder.
-    RepoRead { repo: String, what: String },
-    RepoPush { fd: u64, repo: String, prefix: String, author: String, request: Vec<u8>, buf: u64, n: usize },
+    RepoRead {
+        repo: String,
+        what: String,
+    },
+    RepoPush {
+        fd: u64,
+        repo: String,
+        prefix: String,
+        author: String,
+        request: Vec<u8>,
+        buf: u64,
+        n: usize,
+    },
     /// epoll_wait on a set with sockets: refresh their readiness, then decide.
-    EpollWait { epfd: u64, out: u64, max: usize, timeout_us: Option<u64>, conns: Vec<(usize, net::Conn)> },
+    EpollWait {
+        epfd: u64,
+        out: u64,
+        max: usize,
+        timeout_us: Option<u64>,
+        conns: Vec<(usize, net::Conn)>,
+    },
 }
 
 /// Sentinel: finish this call with `later` after unlocking.
 pub const LATER: i64 = i64::MIN + 3;
+/// Open directory handles a program may hold at once.
+const MAX_DIR_HANDLES: usize = 64;
 const EEXIST: i64 = -17;
 const EISDIR: i64 = -21;
 const ENOTDIR: i64 = -20;
 const EFBIG: i64 = -27;
 const MAX_HOME_FILE: usize = 4 << 20;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Regular,
     Null,
@@ -387,6 +554,8 @@ enum Kind {
     /// Read / write end of an in-program pipe (index into `pipes`).
     PipeR(usize),
     PipeW(usize),
+    /// One end of a socketpair: it reads pipe `.0` and writes pipe `.1`.
+    Pair(usize, usize),
     /// eventfd: a counter (in `File::count`).
     Event,
     /// An epoll instance (index into `epolls`).
@@ -408,15 +577,74 @@ pub const STACK_PAGES_LINUX: u64 = 128; // 512 KiB
 
 impl Linux {
     pub fn new(brk: u64) -> Linux {
-        Linux { brk_start: brk, brk, fs_base: 0, files: alloc::vec![Some(File::plain(&[], Kind::Stdin)), Some(File::plain(&[], Kind::Stdout)), Some(File::plain(&[], Kind::Stdout))], partial: Vec::new(), unsupported: Vec::new(), code: Vec::new(), later: None, dirs: Vec::new(), tid: 0, clear_tid: 0, others: Vec::new(), next_tid: 0, pending: None, threads_made: 1, net: Vec::new(), repo: None, calls: alloc::vec![0; 512], recent: alloc::collections::VecDeque::new(), failed: alloc::collections::BTreeMap::new(), pending_path: None, pipes: Vec::new(), epolls: Vec::new(), cur_nr: 0, actions: alloc::vec![SigAction::default(); 65], sigmask: 0, sigpending: 0, altstack: (0, 0), suspend_mask: None, umask: 0o022, signals_delivered: 0, procs: Vec::new(), swaps: Vec::new(), cur: 0, processes_made: 1, exec_ctx: None, tmp: Default::default(), tmp_bytes: 0, cwd: String::from("/home"), tty: None, parked: false, wake_at: 0, yield_at: 0, kick: false }
+        Linux {
+            brk_start: brk,
+            brk,
+            fs_base: 0,
+            files: alloc::vec![
+                Some(File::plain(&[], Kind::Stdin)),
+                Some(File::plain(&[], Kind::Stdout)),
+                Some(File::plain(&[], Kind::Stdout))
+            ],
+            partial: Vec::new(),
+            unsupported: Vec::new(),
+            code: Vec::new(),
+            later: None,
+            dirs: Vec::new(),
+            tid: 0,
+            clear_tid: 0,
+            others: Vec::new(),
+            next_tid: 0,
+            pending: None,
+            threads_made: 1,
+            net: Vec::new(),
+            repo: None,
+            calls: alloc::vec![0; 512],
+            recent: alloc::collections::VecDeque::new(),
+            failed: alloc::collections::BTreeMap::new(),
+            pending_path: None,
+            first: Vec::new(),
+            unsaved: Vec::new(),
+            pipes: Vec::new(),
+            epolls: Vec::new(),
+            cur_nr: 0,
+            actions: alloc::vec![SigAction::default(); 65],
+            sigmask: 0,
+            sigpending: 0,
+            altstack: (0, 0),
+            suspend_mask: None,
+            umask: 0o022,
+            signals_delivered: 0,
+            procs: Vec::new(),
+            swaps: Vec::new(),
+            cur: 0,
+            processes_made: 1,
+            exec_ctx: None,
+            tmp: Default::default(),
+            tmp_bytes: 0,
+            cwd: String::from("/home"),
+            tty: None,
+            parked: false,
+            wake_at: 0,
+            yield_at: 0,
+            kick: false,
+        }
     }
     /// The network hosts from the manifest: `net = "api.anthropic.com:443 10.0.2.2:8080"`.
     /// Names are host names or dotted IPv4 addresses; at most 16 entries.
     pub fn set_net(&mut self, list: &str) {
         for item in list.split_whitespace().take(16) {
-            let Some((h, port)) = item.rsplit_once(':') else { continue };
-            let Ok(port) = port.parse::<u16>() else { continue };
-            let ok = !h.is_empty() && h.len() <= 253 && port != 0 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            let Some((h, port)) = item.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = port.parse::<u16>() else {
+                continue;
+            };
+            let ok = !h.is_empty()
+                && h.len() <= 253
+                && port != 0
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
             if ok {
                 self.net.push((String::from(h).to_ascii_lowercase(), port));
             }
@@ -426,7 +654,13 @@ impl Linux {
     pub fn set_repo(&mut self, grant: &str) {
         let mut it = grant.split_whitespace();
         if let (Some(r), Some(pre), None) = (it.next(), it.next(), it.next()) {
-            if crate::repo::valid_repo(r) && !pre.is_empty() && pre.len() <= 64 && pre.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) {
+            if crate::repo::valid_repo(r)
+                && !pre.is_empty()
+                && pre.len() <= 64
+                && pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+            {
                 self.repo = Some((String::from(r), String::from(pre)));
             }
         }
@@ -452,7 +686,13 @@ fn poke(space: Space, va: u64, bytes: &[u8]) -> Result<(), &'static str> {
         let at = va + done as u64;
         let m = space.translate(at).ok_or("stack")?;
         let n = (PAGE - at % PAGE).min((bytes.len() - done) as u64) as usize;
-        unsafe { core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), phys_to_virt(m.phys) as *mut u8, n) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes[done..].as_ptr(),
+                phys_to_virt(m.phys) as *mut u8,
+                n,
+            )
+        };
         done += n;
     }
     Ok(())
@@ -460,11 +700,26 @@ fn poke(space: Space, va: u64, bytes: &[u8]) -> Result<(), &'static str> {
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
-pub fn initial_stack(space: Space, top: u64, name: &str, args: &[&str], terminal: bool, extra_env: &[&str], entry: u64, phdr: u64, phnum: u64, base: u64) -> Result<u64, &'static str> {
+pub fn initial_stack(
+    space: Space,
+    top: u64,
+    name: &str,
+    args: &[&str],
+    terminal: bool,
+    extra_env: &[&str],
+    entry: u64,
+    phdr: u64,
+    phnum: u64,
+    base: u64,
+) -> Result<u64, &'static str> {
     let mut argv: Vec<&str> = alloc::vec![name];
     argv.extend(args.iter().take(15).copied());
     // The default environment, with the manifest's entries replacing or adding names.
-    let mut env: Vec<&str> = if terminal { TERMINAL_ENV.to_vec() } else { DEFAULT_ENV.to_vec() };
+    let mut env: Vec<&str> = if terminal {
+        TERMINAL_ENV.to_vec()
+    } else {
+        DEFAULT_ENV.to_vec()
+    };
     for e in extra_env {
         let name = e.split('=').next().unwrap_or("");
         env.retain(|x| x.split('=').next() != Some(name));
@@ -478,8 +733,13 @@ pub fn initial_stack(space: Space, top: u64, name: &str, args: &[&str], terminal
 pub fn manifest_env(field: &str) -> Result<Vec<String>, &'static str> {
     let mut out = Vec::new();
     for w in field.split_whitespace() {
-        let (name, _) = w.split_once('=').ok_or("manifest env: an entry is not NAME=value")?;
-        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') || name.as_bytes()[0].is_ascii_digit() {
+        let (name, _) = w
+            .split_once('=')
+            .ok_or("manifest env: an entry is not NAME=value")?;
+        if name.is_empty()
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || name.as_bytes()[0].is_ascii_digit()
+        {
             return Err("manifest env: bad name");
         }
         if name.starts_with("LD_") {
@@ -498,12 +758,31 @@ const MAX_ARGS: usize = 256;
 const MAX_ARG_BYTES: usize = 128 * 1024;
 
 /// The default environment of a Linux program on NOVA.
-const DEFAULT_ENV: [&str; 4] = ["HOME=/home", "PATH=/cell:/usr/bin:/bin", "TERM=dumb", "LANG=C.UTF-8"];
+const DEFAULT_ENV: [&str; 4] = [
+    "HOME=/home",
+    "PATH=/cell:/usr/bin:/bin",
+    "TERM=dumb",
+    "LANG=C.UTF-8",
+];
 /// ... and of one in a terminal window.
-const TERMINAL_ENV: [&str; 4] = ["HOME=/home", "PATH=/cell:/usr/bin:/bin", "TERM=xterm-256color", "LANG=C.UTF-8"];
+const TERMINAL_ENV: [&str; 4] = [
+    "HOME=/home",
+    "PATH=/cell:/usr/bin:/bin",
+    "TERM=xterm-256color",
+    "LANG=C.UTF-8",
+];
 
 /// The start-up stack with `argv` (argv[0] first) and `envp` (None: NOVA's default).
-pub fn initial_stack_with(space: Space, top: u64, args: &[&str], envp: Option<&[&str]>, entry: u64, phdr: u64, phnum: u64, base: u64) -> Result<u64, &'static str> {
+pub fn initial_stack_with(
+    space: Space,
+    top: u64,
+    args: &[&str],
+    envp: Option<&[&str]>,
+    entry: u64,
+    phdr: u64,
+    phnum: u64,
+    base: u64,
+) -> Result<u64, &'static str> {
     let mut sp = top;
     let put = |bytes: &[u8], sp: &mut u64| -> Result<u64, &'static str> {
         *sp -= bytes.len() as u64;
@@ -605,7 +884,8 @@ pub static TURNS_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 
 pub fn init_terminal() {
     let mut b = [0u8; 8];
-    let off = crate::fwcfg::read_file("opt/nova/termturn", &mut b).is_some_and(|n| &b[..n] == b"off");
+    let off =
+        crate::fwcfg::read_file("opt/nova/termturn", &mut b).is_some_and(|n| &b[..n] == b"off");
     TURNS_OFF.store(off, Ordering::Relaxed);
 }
 
@@ -618,7 +898,9 @@ impl Linux {
 /// The program runs in a terminal window: its standard input, output and error are the
 /// terminal, its process group the foreground one.
 pub fn attach_terminal(l: &mut Linux, cols: u16, rows: u16, pgrp: u32) {
-    l.tty = Some(alloc::boxed::Box::new(crate::tty::Tty::new(cols, rows, pgrp)));
+    l.tty = Some(alloc::boxed::Box::new(crate::tty::Tty::new(
+        cols, rows, pgrp,
+    )));
     for fd in 0..3 {
         l.files[fd] = Some(File::plain(&[], Kind::Tty));
     }
@@ -626,8 +908,14 @@ pub fn attach_terminal(l: &mut Linux, cols: u16, rows: u16, pgrp: u32) {
 
 /// Start a turn: returns whether the program was parked (resume by picking a thread).
 pub fn begin_turn(p: &mut Proc) -> bool {
-    let Some(l) = p.linux.as_mut().filter(|l| l.tty.is_some()) else { return false };
-    l.yield_at = if TURNS_OFF.load(Ordering::Relaxed) { 0 } else { time::now_us() + TERM_TURN_US };
+    let Some(l) = p.linux.as_mut().filter(|l| l.tty.is_some()) else {
+        return false;
+    };
+    l.yield_at = if TURNS_OFF.load(Ordering::Relaxed) {
+        0
+    } else {
+        time::now_us() + TERM_TURN_US
+    };
     l.kick = false;
     core::mem::replace(&mut l.parked, false)
 }
@@ -641,7 +929,9 @@ pub fn park(p: &mut Proc, wake: Option<u64>) {
 
 /// Should a parked session get a turn now?
 pub fn wants_turn(p: &Proc, now: u64) -> bool {
-    p.linux.as_ref().is_some_and(|l| l.parked && (l.kick || (l.wake_at != 0 && now >= l.wake_at)))
+    p.linux
+        .as_ref()
+        .is_some_and(|l| l.parked && (l.kick || (l.wake_at != 0 && now >= l.wake_at)))
 }
 
 /// Keys from the window.
@@ -659,14 +949,19 @@ pub fn tty_input(p: &mut Proc, bytes: &[u8]) {
 
 /// Output for the screen (at most `max` bytes).
 pub fn tty_output(p: &mut Proc, max: usize) -> Vec<u8> {
-    let Some(l) = p.linux.as_mut() else { return Vec::new() };
-    let Some(t) = l.tty.as_mut() else { return Vec::new() };
+    let Some(l) = p.linux.as_mut() else {
+        return Vec::new();
+    };
+    let Some(t) = l.tty.as_mut() else {
+        return Vec::new();
+    };
     let n = t.output.len().min(max);
     if n == 0 {
         return Vec::new();
     }
     let full = !t.writable();
     let out: Vec<u8> = t.output.drain(..n).collect();
+    t.gen += 1; // room to write: an event
     if full {
         l.kick = true; // a writer may be waiting for room
     }
@@ -697,18 +992,32 @@ pub fn tty_info(p: &Proc) -> Option<(u32, bool, bool)> {
 fn tty_signal(l: &mut Linux, own_pid: u32, sig: u64) {
     let pg = l.tty.as_ref().map_or(0, |t| t.pgrp);
     let targets: Vec<usize> = if l.procs.is_empty() {
-        if pg == own_pid { alloc::vec![0] } else { Vec::new() }
+        if pg == own_pid {
+            alloc::vec![0]
+        } else {
+            Vec::new()
+        }
     } else {
-        (0..l.procs.len()).filter(|&k| l.procs[k].state == PState::Running && l.procs[k].pgid == pg).collect()
+        (0..l.procs.len())
+            .filter(|&k| l.procs[k].state == PState::Running && l.procs[k].pgid == pg)
+            .collect()
     };
     let b = bit(sig);
     for k in targets {
-        let acts = if k == l.cur { &l.actions } else { &l.swaps[k].actions };
+        let acts = if k == l.cur {
+            &l.actions
+        } else {
+            &l.swaps[k].actions
+        };
         let act = acts.get(sig as usize).copied().unwrap_or_default();
         if act.handler == SIG_IGN || (act.handler == 0 && !default_ends(sig)) {
             continue;
         }
-        let i = l.others.iter().position(|t| t.proc == k && t.sigmask & b == 0).or_else(|| l.others.iter().position(|t| t.proc == k));
+        let i = l
+            .others
+            .iter()
+            .position(|t| t.proc == k && t.sigmask & b == 0)
+            .or_else(|| l.others.iter().position(|t| t.proc == k));
         if let Some(i) = i {
             l.others[i].sigpending |= b;
         }
@@ -719,9 +1028,20 @@ fn tty_signal(l: &mut Linux, own_pid: u32, sig: u64) {
 fn group_of(p: &Proc, pid: u64) -> Result<(usize, u32, u32), i64> {
     let l = p.linux.as_ref().unwrap();
     if l.procs.is_empty() {
-        return if pid == 0 || pid == p.pid as u64 { Ok((0, p.pid, p.pid)) } else { Err(-3) };
+        return if pid == 0 || pid == p.pid as u64 {
+            Ok((0, p.pid, p.pid))
+        } else {
+            Err(-3)
+        };
     }
-    let k = if pid == 0 { l.cur } else { l.procs.iter().position(|i| i.pid as u64 == pid && i.state != PState::Reaped).ok_or(-3i64)? };
+    let k = if pid == 0 {
+        l.cur
+    } else {
+        l.procs
+            .iter()
+            .position(|i| i.pid as u64 == pid && i.state != PState::Reaped)
+            .ok_or(-3i64)?
+    };
     Ok((k, l.procs[k].pgid, l.procs[k].sid))
 }
 
@@ -730,16 +1050,33 @@ fn setpgid(p: &mut Proc, pid: u64, pgid: u64) -> Result<i64, i64> {
     ensure_family(p);
     let l = p.linux.as_mut().unwrap();
     let cur = l.cur;
-    let k = if pid == 0 { cur } else { l.procs.iter().position(|i| i.pid as u64 == pid && i.state == PState::Running).ok_or(-3i64)? };
+    let k = if pid == 0 {
+        cur
+    } else {
+        l.procs
+            .iter()
+            .position(|i| i.pid as u64 == pid && i.state == PState::Running)
+            .ok_or(-3i64)?
+    };
     if k != cur && l.procs[k].parent != Some(cur) {
         return Err(-3); // ESRCH
     }
-    let new = if pgid == 0 { l.procs[k].pid } else { u32::try_from(pgid).map_err(|_| EINVAL_)? };
+    let new = if pgid == 0 {
+        l.procs[k].pid
+    } else {
+        u32::try_from(pgid).map_err(|_| EINVAL_)?
+    };
     if new == l.procs[k].pgid {
         return Ok(0);
     }
     let sid = l.procs[k].sid;
-    if l.procs[k].pid == sid || (new != l.procs[k].pid && !l.procs.iter().any(|i| i.pgid == new && i.sid == sid && i.state == PState::Running)) {
+    if l.procs[k].pid == sid
+        || (new != l.procs[k].pid
+            && !l
+                .procs
+                .iter()
+                .any(|i| i.pgid == new && i.sid == sid && i.state == PState::Running))
+    {
         return Err(EPERM_);
     }
     l.procs[k].pgid = new;
@@ -747,10 +1084,24 @@ fn setpgid(p: &mut Proc, pid: u64, pgid: u64) -> Result<i64, i64> {
 }
 
 fn tty_ioctl(p: &mut Proc, space: Space, fd: u64, req: u64, arg: u64) -> Result<i64, i64> {
-    let wanted_group = if req == 0x5410 { Some(u32::from_le_bytes(copy_from_user(space, arg, 4)?.try_into().unwrap())) } else { None };
+    let wanted_group = if req == 0x5410 {
+        Some(u32::from_le_bytes(
+            copy_from_user(space, arg, 4)?.try_into().unwrap(),
+        ))
+    } else {
+        None
+    };
     let group_ok = wanted_group.is_some_and(|g| {
         let l = p.linux.as_ref().unwrap();
-        if l.procs.is_empty() { g == p.pid } else { l.procs.iter().any(|i| i.pgid == g && i.state == PState::Running) }
+        if l.procs.is_empty() {
+            g == p.pid
+        } else {
+            l.procs
+                .iter()
+                // A process that ended but isn't reaped yet still belongs to its group, as on Linux
+                // (a pipeline's first command often ends before the shell hands it the terminal).
+                .any(|i| i.pgid == g && matches!(i.state, PState::Running | PState::Zombie(_)))
+        }
     });
     let leader = group_of(p, 0).map(|g| g.2).unwrap_or(p.pid);
     let l = p.linux.as_mut().unwrap();
@@ -767,7 +1118,7 @@ fn tty_ioctl(p: &mut Proc, space: Space, fd: u64, req: u64, arg: u64) -> Result<
             Ok(0)
         }
         0x5413 => copy_to_user(space, arg, &t.winsize()).map(|_| 0), // TIOCGWINSZ
-        0x5414 => Ok(0),                                             // TIOCSWINSZ: the window decides the size
+        0x5414 => Ok(0), // TIOCSWINSZ: the window decides the size
         0x540F => copy_to_user(space, arg, &t.pgrp.to_le_bytes()).map(|_| 0), // TIOCGPGRP
         0x5410 => {
             // TIOCSPGRP: only to a group of this family
@@ -808,20 +1159,76 @@ pub fn finish(p: &mut Proc) -> Vec<(String, Vec<u8>)> {
     if p.linux.is_none() {
         return Vec::new();
     }
-    if p.exit_message.as_deref().is_some_and(|m| m.contains("signal")) || EXIT_CODE.load(Ordering::Relaxed) != 0 {
+    if p.exit_message
+        .as_deref()
+        .is_some_and(|m| m.contains("signal"))
+        || EXIT_CODE.load(Ordering::Relaxed) != 0
+    {
         // Ended by a signal: the system calls just before, to see why (results: negative is
         // -errno; LATER/SWITCH markers are NOVA's own).
         let l = p.linux.as_ref().unwrap();
         // Up to the first write to standard error (where a crash report usually starts).
-        let upto = l.recent.iter().position(|(n, a, _, _)| *n == 1 && *a == 2).unwrap_or(l.recent.len());
+        let upto = l
+            .recent
+            .iter()
+            .position(|(n, a, _, _)| *n == 1 && *a == 2)
+            .unwrap_or(l.recent.len());
         let from = upto.saturating_sub(48);
-        let t: Vec<String> = l.recent.iter().skip(from).take(upto - from).map(|(n, a, b, r)| alloc::format!("{}({:#x},{:#x})={}", n, a, b, r)).collect();
-        let fails: Vec<String> = l.failed.iter().map(|((n, e), (k, a, b, path))| if path.is_empty() { alloc::format!("{}={}×{} (first {:#x},{:#x})", n, e, k, a, b) } else { alloc::format!("{}={}×{} (first {:?})", n, e, k, path) }).collect();
+        let t: Vec<String> = l
+            .recent
+            .iter()
+            .skip(from)
+            .take(upto - from)
+            .map(|(n, a, b, r)| alloc::format!("{}({:#x},{:#x})={}", n, a, b, r))
+            .collect();
+        let fails: Vec<String> = l
+            .failed
+            .iter()
+            .map(|((n, e), (k, a, b, path))| {
+                if path.is_empty() {
+                    alloc::format!("{}={}×{} (first {:#x},{:#x})", n, e, k, a, b)
+                } else {
+                    alloc::format!("{}={}×{} (first {:?})", n, e, k, path)
+                }
+            })
+            .collect();
         for (i, chunk) in fails.chunks(4).enumerate() {
-            crate::klog!("linux '{}' failed system calls [{}]: {}", p.name, i, chunk.join(" "));
+            crate::klog!(
+                "linux '{}' failed system calls [{}]: {}",
+                p.name,
+                i,
+                chunk.join(" ")
+            );
         }
         for (i, chunk) in t.chunks(6).enumerate() {
-            crate::klog!("linux '{}' last system calls [{}]: {}", p.name, i, chunk.join(" "));
+            crate::klog!(
+                "linux '{}' last system calls [{}]: {}",
+                p.name,
+                i,
+                chunk.join(" ")
+            );
+        }
+    }
+    {
+        // `opt/nova/lxtrace=on` (diagnosis): the program's logged calls, with threads, at exit.
+        let mut b = [0u8; 8];
+        if crate::fwcfg::read_file("opt/nova/lxtrace", &mut b).is_some_and(|n| &b[..n] == b"on") {
+            let l = p.linux.as_ref().unwrap();
+            let main = p.pid as u32;
+            let seq: Vec<String> = l
+                .first
+                .iter()
+                .map(|(n, r, w, t)| {
+                    if *t == main || *t == 0 {
+                        alloc::format!("{}({})={}", n, w, r)
+                    } else {
+                        alloc::format!("t{}:{}({})={}", t, n, w, r)
+                    }
+                })
+                .collect();
+            for (i, chunk) in seq.chunks(12).enumerate() {
+                crate::klog!("lxtrace '{}' [{}]: {}", p.name, i, chunk.join(" "));
+            }
         }
     }
     // The whole family ends: process 0's memory is the one the task frees; the others first.
@@ -835,29 +1242,67 @@ pub fn finish(p: &mut Proc) -> Vec<(String, Vec<u8>)> {
     }
     cow_release(p.space);
     p.heap_used += lazy_release(p.space);
-    let Some(l) = p.linux.as_mut() else { return Vec::new() };
+    let Some(l) = p.linux.as_mut() else {
+        return Vec::new();
+    };
     // A terminal session: what it printed that the window hasn't taken yet goes with the outcome.
     if let Some(t) = l.tty.take() {
         p.emitted = t.output;
     }
-    let Some(l) = p.linux.as_mut() else { return Vec::new() };
+    let Some(l) = p.linux.as_mut() else {
+        return Vec::new();
+    };
     // Files still open with unsaved changes are written when the program ends (as on close).
-    let dirty: Vec<(String, Vec<u8>)> = l.files.iter_mut().filter_map(|f| f.take()).filter_map(|f| f.home).filter(|h| h.dirty).map(|h| (h.key, h.buf)).collect();
+    let dirty: Vec<(String, Vec<u8>)> = l
+        .files
+        .iter_mut()
+        .filter_map(|f| f.take())
+        .filter_map(|f| f.home)
+        .filter_map(|h| {
+            let mut g = h.lock();
+            // Once per shared file: the first copy found clears the mark.
+            g.dirty.then(|| {
+                g.dirty = false;
+                (g.key.clone(), g.buf.clone())
+            })
+        })
+        .collect();
     let tail = core::mem::take(&mut l.partial);
-    let missing: Vec<String> = l.unsupported.iter().map(|(n, k)| alloc::format!("{}×{}", n, k)).collect();
+    let missing: Vec<String> = l
+        .unsupported
+        .iter()
+        .map(|(n, k)| alloc::format!("{}×{}", n, k))
+        .collect();
     if !tail.is_empty() {
         p.output.push(String::from_utf8_lossy(&tail).into_owned());
     }
     if !missing.is_empty() && p.exit_message.is_none() {
-        p.exit_message = Some(alloc::format!("Linux system calls not supported yet (number×times): {}", missing.join(", ")));
+        p.exit_message = Some(alloc::format!(
+            "Linux system calls not supported yet (number×times): {}",
+            missing.join(", ")
+        ));
     }
     if p.syscalls > 100_000 {
         // A program that spent its time in system calls: say which.
-        let mut top: Vec<(usize, u32)> = l.calls.iter().copied().enumerate().filter(|(_, n)| *n > 0).collect();
+        let mut top: Vec<(usize, u32)> = l
+            .calls
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, n)| *n > 0)
+            .collect();
         top.sort_by(|x, y| y.1.cmp(&x.1));
-        let t: Vec<String> = top.iter().take(4).map(|(n, k)| alloc::format!("{}×{}", n, k)).collect();
+        let t: Vec<String> = top
+            .iter()
+            .take(4)
+            .map(|(n, k)| alloc::format!("{}×{}", n, k))
+            .collect();
         let m = p.exit_message.take().map_or(String::new(), |m| m + "; ");
-        p.exit_message = Some(alloc::format!("{}busiest system calls (number×times): {}", m, t.join(", ")));
+        p.exit_message = Some(alloc::format!(
+            "{}busiest system calls (number×times): {}",
+            m,
+            t.join(", ")
+        ));
     }
     dirty
 }
@@ -900,7 +1345,9 @@ fn until_us(space: Space, ts: u64, absolute: bool, realtime: bool) -> Result<u64
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(EINVAL_);
     }
-    let us = (sec as u64).saturating_mul(1_000_000).saturating_add(nsec as u64 / 1000);
+    let us = (sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(nsec as u64 / 1000);
     let now = time::now_us();
     Ok(if !absolute {
         now.saturating_add(us).max(1)
@@ -927,7 +1374,9 @@ fn first_wake(l: &Linux) -> Option<u64> {
 
 /// Is any thread waiting on a socket (so readiness must be fetched while it waits)?
 fn waits_on_net(l: &Linux) -> bool {
-    l.others.iter().any(|t| matches!(t.wait, Wait::Restart { cond, .. } if cond_net(l, cond)))
+    l.others
+        .iter()
+        .any(|t| matches!(t.wait, Wait::Restart { cond, .. } if cond_net(l, cond)))
 }
 
 /// The running thread gave up the CPU with registers `out` (None: it was already put
@@ -939,11 +1388,25 @@ pub fn switch(p: &mut Proc, out: Option<Ctx>) -> Next {
         fx.0.copy_from_slice(&p.fx.0);
         saved_fx = Some(fx);
     }
-    let Some(l) = p.linux.as_mut() else { return Next::Deadlock };
+    let Some(l) = p.linux.as_mut() else {
+        return Next::Deadlock;
+    };
     if let (Some(ctx), Some(fx)) = (out, saved_fx) {
         let wait = l.pending.take().unwrap_or(Wait::Ready);
         if wait != Wait::Exited {
-            l.others.push(Thread { tid: l.tid, ctx, fx, fs_base: l.fs_base, clear_tid: l.clear_tid, wait, sigmask: l.sigmask, sigpending: l.sigpending, altstack: l.altstack, proc: l.cur, suspend_mask: l.suspend_mask.take() });
+            l.others.push(Thread {
+                tid: l.tid,
+                ctx,
+                fx,
+                fs_base: l.fs_base,
+                clear_tid: l.clear_tid,
+                wait,
+                sigmask: l.sigmask,
+                sigpending: l.sigpending,
+                altstack: l.altstack,
+                proc: l.cur,
+                suspend_mask: l.suspend_mask.take(),
+            });
         }
     }
     let now = time::now_us();
@@ -970,13 +1433,33 @@ pub fn switch(p: &mut Proc, out: Option<Ctx>) -> Next {
         t.wait = Wait::Ready;
     }
     // Blocked calls whose condition now holds run again; those past their time return 0.
-    let waiting: Vec<(usize, Option<Cond>)> = l.others.iter().map(|t| (t.proc, if let Wait::Restart { cond, .. } = t.wait { Some(cond) } else { None })).collect();
-    let holds: Vec<bool> = waiting.into_iter().map(|(k, c)| c.is_some_and(|c| with_tables(l, k, |l| cond_holds(l, c)))).collect();
+    let waiting: Vec<(usize, Option<Cond>)> = l
+        .others
+        .iter()
+        .map(|t| {
+            (
+                t.proc,
+                if let Wait::Restart { cond, .. } = t.wait {
+                    Some(cond)
+                } else {
+                    None
+                },
+            )
+        })
+        .collect();
+    let holds: Vec<bool> = waiting
+        .into_iter()
+        .map(|(k, c)| c.is_some_and(|c| with_tables(l, k, |l| cond_holds(l, c))))
+        .collect();
     // A thread waiting in fork/vfork goes on once its child runs another program or ends.
-    let forks: Vec<Option<u32>> = l.others.iter().map(|t| match t.wait {
-        Wait::Vfork { child } if released(l, child) => Some(l.procs[child].pid),
-        _ => None,
-    }).collect();
+    let forks: Vec<Option<u32>> = l
+        .others
+        .iter()
+        .map(|t| match t.wait {
+            Wait::Vfork { child } if released(l, child) => Some(l.procs[child].pid),
+            _ => None,
+        })
+        .collect();
     for (t, f) in l.others.iter_mut().zip(forks) {
         if let Some(pid) = f {
             t.wait = Wait::Ready;
@@ -1025,7 +1508,15 @@ pub fn switch(p: &mut Proc, out: Option<Ctx>) -> Next {
         l.altstack = t.altstack;
         l.suspend_mask = t.suspend_mask;
         // Another thread ready, or one blocked on something this one may change: come back.
-        let slice = if l.others.iter().any(|t| t.wait == Wait::Ready || matches!(t.wait, Wait::Restart { .. })) { now + SLICE_US } else { u64::MAX };
+        let slice = if l
+            .others
+            .iter()
+            .any(|t| t.wait == Wait::Ready || matches!(t.wait, Wait::Restart { .. }))
+        {
+            now + SLICE_US
+        } else {
+            u64::MAX
+        };
         let mut at = first_wake(l).unwrap_or(u64::MAX).min(slice);
         if l.tty.is_some() && l.yield_at != 0 {
             at = at.min(l.yield_at); // a terminal session gives the CPU back after its turn
@@ -1044,14 +1535,23 @@ pub fn switch(p: &mut Proc, out: Option<Ctx>) -> Next {
                 // parent's (the next thread picked may be the parent's, written to directly).
                 unsafe { vmm::kernel_space().activate() };
                 enter(p, parent);
-                end_process(p.linux.as_mut().unwrap(), k, (code.saturating_sub(128) & 0x7F) as u32);
+                end_process(
+                    p.linux.as_mut().unwrap(),
+                    k,
+                    (code.saturating_sub(128) & 0x7F) as u32,
+                );
                 unsafe { p.space.activate() };
                 return switch(p, None);
             }
             Delivery::End => return Next::End,
             _ => {}
         }
-        return Next::Run { ctx: t.ctx, fs_base: t.fs_base, switch_at: if at == u64::MAX { 0 } else { at }, space: p.space };
+        return Next::Run {
+            ctx: t.ctx,
+            fs_base: t.fs_base,
+            switch_at: if at == u64::MAX { 0 } else { at },
+            space: p.space,
+        };
     }
     let mut first = first_wake(l);
     if waits_on_net(l) {
@@ -1069,7 +1569,9 @@ pub fn switch(p: &mut Proc, out: Option<Ctx>) -> Next {
                 .others
                 .iter()
                 .map(|t| match t.wait {
-                    Wait::Futex { addr, .. } => alloc::format!("thread {} waits at {:#x}", t.tid, addr),
+                    Wait::Futex { addr, .. } => {
+                        alloc::format!("thread {} waits at {:#x}", t.tid, addr)
+                    }
                     _ => alloc::format!("thread {}", t.tid),
                 })
                 .collect();
@@ -1099,24 +1601,61 @@ fn add_file(l: &mut Linux, f: File) -> Result<i64, i64> {
 fn dup_file(l: &mut Linux, fd: u64) -> Result<File, i64> {
     let f = file_of(l, fd).ok_or(EBADF)?;
     let copy = match f.kind {
-        Kind::Home if f.home.as_ref().is_some_and(|h| h.writable) => return Err(EINVAL_),
         Kind::Socket | Kind::Event | Kind::Epoll(_) | Kind::RepoPush => return Err(EINVAL_),
-        _ => File { data: f.data, pos: f.pos, kind: f.kind, home: f.home.as_ref().map(|h| Home { key: h.key.clone(), buf: h.buf.clone(), dirty: false, writable: false, append: false }), sock: None, tkey: f.tkey.clone(), count: f.count, nonblock: f.nonblock, semaphore: f.semaphore, cloexec: false, path: f.path.clone() },
+        _ => File {
+            data: f.data,
+            pos: f.pos,
+            kind: f.kind,
+            home: f.home.clone(),
+            sock: None,
+            tkey: f.tkey.clone(),
+            count: f.count,
+            nonblock: f.nonblock,
+            semaphore: f.semaphore,
+            cloexec: false,
+            path: f.path.clone(),
+            gen: f.gen,
+        },
     };
-    match copy.kind {
-        Kind::PipeR(i) => {
-            if let Some(Some(pp)) = l.pipes.get_mut(i) {
-                pp.readers += 1;
-            }
-        }
-        Kind::PipeW(i) => {
-            if let Some(Some(pp)) = l.pipes.get_mut(i) {
-                pp.writers += 1;
-            }
-        }
-        _ => {}
+    let (r, w) = pipe_ends(copy.kind);
+    if let Some(Some(pp)) = r.and_then(|i| l.pipes.get_mut(i)) {
+        pp.readers += 1;
+    }
+    if let Some(Some(pp)) = w.and_then(|i| l.pipes.get_mut(i)) {
+        pp.writers += 1;
     }
     Ok(copy)
+}
+
+/// The pipes a descriptor reads from and writes to.
+fn pipe_ends(k: Kind) -> (Option<usize>, Option<usize>) {
+    match k {
+        Kind::PipeR(i) => (Some(i), None),
+        Kind::PipeW(i) => (None, Some(i)),
+        Kind::Pair(r, w) => (Some(r), Some(w)),
+        _ => (None, None),
+    }
+}
+
+/// A descriptor for `k` was closed: count its pipe ends down (a pipe nobody holds is freed).
+fn release_pipe_ends(l: &mut Linux, k: Kind) {
+    let (r, w) = pipe_ends(k);
+    for (i, reader) in [(r, true), (w, false)]
+        .into_iter()
+        .filter_map(|(i, rd)| i.map(|i| (i, rd)))
+    {
+        if let Some(Some(pp)) = l.pipes.get_mut(i) {
+            if reader {
+                pp.readers = pp.readers.saturating_sub(1);
+            } else {
+                pp.writers = pp.writers.saturating_sub(1);
+            }
+            pp.gen += 1; // the other end sees the change (end of file, EPIPE)
+            if pp.readers == 0 && pp.writers == 0 {
+                l.pipes[i] = None;
+            }
+        }
+    }
 }
 
 /// Put `f` at descriptor `at` (dup2): the slot must be free (callers close it first).
@@ -1134,24 +1673,21 @@ fn place_file(l: &mut Linux, at: usize, f: File) -> Result<i64, i64> {
 /// Close descriptor `fd` without anything that needs the store or the network (pipes,
 /// plain files, std streams). Err(EBUSY) for those that do.
 fn close_simple(l: &mut Linux, fd: u64) -> Result<(), i64> {
-    let busy = file_of(l, fd).is_some_and(|f| f.sock.as_ref().is_some_and(|s| s.conn.is_some()) || f.home.as_ref().is_some_and(|h| h.dirty));
+    // Busy: a connection, or the last copy of a file with unsaved changes.
+    let busy = file_of(l, fd).is_some_and(|f| {
+        f.sock.as_ref().is_some_and(|s| s.conn.is_some())
+            || f.home
+                .as_ref()
+                .is_some_and(|h| alloc::sync::Arc::strong_count(h) == 1 && h.lock().dirty)
+    });
     if busy {
         return Err(-16);
     }
-    let Some(f) = l.files.get_mut(fd as usize).and_then(|x| x.take()) else { return Err(EBADF) };
+    let Some(f) = l.files.get_mut(fd as usize).and_then(|x| x.take()) else {
+        return Err(EBADF);
+    };
     match f.kind {
-        Kind::PipeR(i) | Kind::PipeW(i) => {
-            if let Some(Some(pp)) = l.pipes.get_mut(i) {
-                if matches!(f.kind, Kind::PipeR(_)) {
-                    pp.readers = pp.readers.saturating_sub(1);
-                } else {
-                    pp.writers = pp.writers.saturating_sub(1);
-                }
-                if pp.readers == 0 && pp.writers == 0 {
-                    l.pipes[i] = None;
-                }
-            }
-        }
+        Kind::PipeR(_) | Kind::PipeW(_) | Kind::Pair(..) => release_pipe_ends(l, f.kind),
         Kind::Epoll(i) => {
             if let Some(e) = l.epolls.get_mut(i) {
                 *e = None;
@@ -1171,33 +1707,71 @@ fn file_of(l: &Linux, fd: u64) -> Option<&File> {
 
 /// The thread waits until `cond`; its call runs again then (or returns 0 at `until`).
 fn block(l: &mut Linux, cond: Cond, until: u64) -> i64 {
-    l.pending = Some(Wait::Restart { cond, until, nr: l.cur_nr });
+    l.pending = Some(Wait::Restart {
+        cond,
+        until,
+        nr: l.cur_nr,
+    });
     SWITCH
 }
 
 /// Is `fd` readable / writable now, and its error/hang-up bits (epoll's EPOLLERR|EPOLLHUP).
 /// Sockets answer from the readiness last fetched from the network service.
 fn fd_ready(l: &Linux, fd: u64) -> (bool, bool, u32) {
-    let Some(f) = file_of(l, fd) else { return (false, false, 0) };
+    let Some(f) = file_of(l, fd) else {
+        return (false, false, 0);
+    };
     match f.kind {
         Kind::Stdin => (true, false, 0),
         Kind::Stdout => (false, true, 0),
-        Kind::Tty => l.tty.as_ref().map_or((true, true, 0), |t| (t.readable(), t.writable(), 0)),
+        Kind::Tty => l
+            .tty
+            .as_ref()
+            .map_or((true, true, 0), |t| (t.readable(), t.writable(), 0)),
         Kind::Tmp => (true, true, 0),
         Kind::PipeR(i) => match l.pipes.get(i).and_then(|x| x.as_ref()) {
-            Some(pp) => (!pp.buf.is_empty() || pp.writers == 0, false, if pp.writers == 0 { 0x10 } else { 0 }),
+            Some(pp) => (
+                !pp.buf.is_empty() || pp.writers == 0,
+                false,
+                if pp.writers == 0 { 0x10 } else { 0 },
+            ),
             None => (true, false, 0x10),
         },
         Kind::PipeW(i) => match l.pipes.get(i).and_then(|x| x.as_ref()) {
-            Some(pp) => (false, pp.buf.len() < PIPE_CAP || pp.readers == 0, if pp.readers == 0 { 0x8 } else { 0 }),
+            Some(pp) => (
+                false,
+                pp.buf.len() < PIPE_CAP || pp.readers == 0,
+                if pp.readers == 0 { 0x8 } else { 0 },
+            ),
             None => (false, true, 0x8),
         },
+        Kind::Pair(r, w) => {
+            // Readable: data, or the peer is gone (end of file, EPOLLHUP); writable: room.
+            let (rd, hup) = match l.pipes.get(r).and_then(|x| x.as_ref()) {
+                Some(pp) => (!pp.buf.is_empty() || pp.writers == 0, pp.writers == 0),
+                None => (true, true),
+            };
+            let wr = l
+                .pipes
+                .get(w)
+                .and_then(|x| x.as_ref())
+                .map_or(true, |pp| pp.buf.len() < PIPE_CAP || pp.readers == 0);
+            (rd, wr, if hup { 0x10 | 0x2000 } else { 0 })
+        }
         Kind::Event => (f.count > 0, f.count < u64::MAX - 1, 0),
         Kind::Socket => {
             let s = f.sock.as_ref().unwrap();
             (s.ready.0, s.ready.1, s.ready.2 as u32)
         }
-        Kind::Epoll(i) => (l.epolls.get(i).and_then(|x| x.as_ref()).is_some_and(|e| e.items.iter().any(|&(fd2, want, _)| fd2 != fd && epoll_bits(l, fd2, want) != 0)), false, 0),
+        Kind::Epoll(i) => (
+            l.epolls.get(i).and_then(|x| x.as_ref()).is_some_and(|e| {
+                e.items
+                    .iter()
+                    .any(|&(fd2, want, _)| fd2 != fd && epoll_report(l, e, fd2, want) != 0)
+            }),
+            false,
+            0,
+        ),
         _ => (true, true, 0),
     }
 }
@@ -1232,7 +1806,11 @@ fn cond_holds(l: &Linux, c: Cond) -> bool {
             w || e != 0
         }
         Cond::Epoll(ep) => fd_ready(l, ep).0,
-        Cond::Child { of, pid } => l.procs.iter().any(|i| i.parent == Some(of) && matches!(i.state, PState::Zombie(_)) && pid.is_none_or(|x| i.pid == x)),
+        Cond::Child { of, pid } => l.procs.iter().any(|i| {
+            i.parent == Some(of)
+                && matches!(i.state, PState::Zombie(_))
+                && pid.is_none_or(|x| i.pid == x)
+        }),
         Cond::Never => false,
         Cond::Fds { r, w } => (0..64u64).any(|fd| {
             let (want_r, want_w) = (r & (1 << fd) != 0, w & (1 << fd) != 0);
@@ -1251,7 +1829,11 @@ fn cond_net(l: &Linux, c: Cond) -> bool {
     match c {
         Cond::Readable(fd) | Cond::Writable(fd) => is_sock(fd),
         Cond::Epoll(ep) => match file_of(l, ep).map(|f| f.kind) {
-            Some(Kind::Epoll(i)) => l.epolls.get(i).and_then(|x| x.as_ref()).is_some_and(|e| e.items.iter().any(|&(fd, _, _)| is_sock(fd))),
+            Some(Kind::Epoll(i)) => l
+                .epolls
+                .get(i)
+                .and_then(|x| x.as_ref())
+                .is_some_and(|e| e.items.iter().any(|&(fd, _, _)| is_sock(fd))),
             _ => false,
         },
         Cond::Fds { r, w } => (0..64u64).any(|fd| (r | w) & (1 << fd) != 0 && is_sock(fd)),
@@ -1261,7 +1843,16 @@ fn cond_net(l: &Linux, c: Cond) -> bool {
 
 /// The sockets of a program (file index, connection).
 fn sockets(l: &Linux) -> Vec<(usize, net::Conn)> {
-    l.files.iter().enumerate().filter_map(|(i, f)| f.as_ref().and_then(|f| f.sock.as_ref()).and_then(|s| s.conn).map(|c| (i, c))).collect()
+    l.files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            f.as_ref()
+                .and_then(|f| f.sock.as_ref())
+                .and_then(|s| s.conn)
+                .map(|c| (i, c))
+        })
+        .collect()
 }
 
 fn store_readiness(l: &mut Linux, fresh: &[(usize, net::Conn, (bool, bool, i16))]) {
@@ -1279,25 +1870,97 @@ fn store_readiness(l: &mut Linux, fresh: &[(usize, net::Conn, (bool, bool, i16))
 /// While threads wait on sockets: fetch every socket's readiness from the network service
 /// (with the process table unlocked), then store it. Called by `activate` between threads.
 pub fn refresh_sockets(pid: u32) {
-    let conns = match PROCS.lock().iter().find(|p| p.pid == pid).and_then(|p| p.linux.as_ref()) {
-        Some(l) if l.others.iter().any(|t| matches!(t.wait, Wait::Restart { cond, .. } if cond_net(l, cond))) => sockets(l),
+    let conns = match PROCS
+        .lock()
+        .iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.linux.as_ref())
+    {
+        Some(l)
+            if l.others
+                .iter()
+                .any(|t| matches!(t.wait, Wait::Restart { cond, .. } if cond_net(l, cond))) =>
+        {
+            sockets(l)
+        }
         _ => return,
     };
-    let fresh: Vec<(usize, net::Conn, (bool, bool, i16))> = conns.into_iter().map(|(i, c)| (i, c, readiness(c))).collect();
-    if let Some(l) = PROCS.lock().iter_mut().find(|p| p.pid == pid).and_then(|p| p.linux.as_mut()) {
+    let fresh: Vec<(usize, net::Conn, (bool, bool, i16))> = conns
+        .into_iter()
+        .map(|(i, c)| (i, c, readiness(c)))
+        .collect();
+    if let Some(l) = PROCS
+        .lock()
+        .iter_mut()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.linux.as_mut())
+    {
         store_readiness(l, &fresh);
     }
 }
 
+/// A source's event count (new data, a write to an eventfd, keys, output taken): each
+/// change is an edge for EPOLLET.
+fn fd_gen(l: &Linux, fd: u64) -> u64 {
+    match file_of(l, fd) {
+        Some(f) => match f.kind {
+            Kind::Event => f.gen,
+            Kind::PipeR(i) | Kind::PipeW(i) => {
+                l.pipes.get(i).and_then(|x| x.as_ref()).map_or(0, |p| p.gen)
+            }
+            Kind::Pair(r, w) => [r, w]
+                .iter()
+                .map(|&i| l.pipes.get(i).and_then(|x| x.as_ref()).map_or(0, |p| p.gen))
+                .sum(),
+            Kind::Tty => l.tty.as_ref().map_or(0, |t| t.gen),
+            _ => 0,
+        },
+        None => 0,
+    }
+}
+
+const EPOLLET: u32 = 1 << 31;
+
+/// The events epoll would report for an item now (0: none): level-triggered, whatever is
+/// ready; edge-triggered, only if something new happened since it was last reported.
+fn epoll_report(l: &Linux, e: &Epoll, fd: u64, want: u32) -> u32 {
+    let bits = epoll_bits(l, fd, want);
+    if bits == 0 || want & EPOLLET == 0 {
+        return bits;
+    }
+    if e.seen.get(&fd) == Some(&(bits, fd_gen(l, fd))) {
+        return 0;
+    }
+    bits
+}
+
 /// Write up to `max` ready epoll events to `out`; returns how many.
 fn epoll_collect(l: &mut Linux, space: Space, ep: usize, out: u64, max: usize) -> Result<i64, i64> {
-    let items = l.epolls.get(ep).and_then(|x| x.as_ref()).ok_or(EBADF)?.items.clone();
+    let items = l
+        .epolls
+        .get(ep)
+        .and_then(|x| x.as_ref())
+        .ok_or(EBADF)?
+        .items
+        .clone();
     let mut n = 0usize;
     for (k, &(fd, want, data)) in items.iter().enumerate() {
         if n >= max {
             break;
         }
-        let ev = epoll_bits(l, fd, want);
+        let ev = {
+            let e = l.epolls.get(ep).and_then(|x| x.as_ref()).ok_or(EBADF)?;
+            epoll_report(l, e, fd, want)
+        };
+        if want & EPOLLET != 0 {
+            // Remember what was seen (reported or not ready), so only a change is an edge.
+            let key = (epoll_bits(l, fd, want), fd_gen(l, fd));
+            if ev != 0 || key.0 == 0 {
+                if let Some(Some(e)) = l.epolls.get_mut(ep) {
+                    e.seen.insert(fd, key);
+                }
+            }
+        }
         if ev == 0 {
             continue;
         }
@@ -1375,16 +2038,26 @@ fn allowed_host(l: &Linux, ip: [u8; 4], port: u16) -> Option<String> {
     if net::POLICY_OFF.load(Ordering::Relaxed) {
         return Some(host); // negative control: no allow-list
     }
-    l.net.iter().any(|(h, p)| *h == host && *p == port).then_some(host)
+    l.net
+        .iter()
+        .any(|(h, p)| *h == host && *p == port)
+        .then_some(host)
 }
 
 fn sock_of(l: &mut Linux, fd: u64) -> Result<&mut Sock, i64> {
-    let f = l.files.get_mut(fd as usize).and_then(|x| x.as_mut()).ok_or(EBADF)?;
+    let f = l
+        .files
+        .get_mut(fd as usize)
+        .and_then(|x| x.as_mut())
+        .ok_or(EBADF)?;
     f.sock.as_mut().ok_or(ENOTSOCK)
 }
 
 fn is_socket(l: &Linux, fd: u64) -> bool {
-    l.files.get(fd as usize).and_then(|x| x.as_ref()).is_some_and(|f| f.sock.is_some())
+    l.files
+        .get(fd as usize)
+        .and_then(|x| x.as_ref())
+        .is_some_and(|f| f.sock.is_some())
 }
 
 /// Wait for the network up to `us` microseconds. Waiting isn't CPU time: the program's CPU
@@ -1416,7 +2089,8 @@ fn readiness(c: net::Conn) -> (bool, bool, i16) {
 /// Forked children map their parent's pages read-only until they write: (va → the rights
 /// the page really has). Kept by address space, outside the process table, so the page-fault
 /// path can copy a page without it.
-static COW: crate::sync::SpinLock<Vec<(u64, alloc::collections::BTreeMap<u64, u64>)>> = crate::sync::SpinLock::new(Vec::new());
+static COW: crate::sync::SpinLock<Vec<(u64, alloc::collections::BTreeMap<u64, u64>)>> =
+    crate::sync::SpinLock::new(Vec::new());
 
 fn cow_set(space: Space, va: u64, flags: u64) {
     let mut t = COW.lock();
@@ -1440,18 +2114,28 @@ pub fn cow_fault(space: Space, addr: u64) -> bool {
     let va = addr & !(PAGE - 1);
     let flags = {
         let mut t = COW.lock();
-        let Some((_, m)) = t.iter_mut().find(|(r, _)| *r == space.root) else { return false };
+        let Some((_, m)) = t.iter_mut().find(|(r, _)| *r == space.root) else {
+            return false;
+        };
         let Some(f) = m.remove(&va) else { return false };
         f
     };
-    let Some(m) = space.translate(va) else { return false };
+    let Some(m) = space.translate(va) else {
+        return false;
+    };
     let frame = m.phys & !(PAGE - 1);
     if super::frame_users(frame) <= 1 {
         let _ = space.unmap(va);
         return space.map(va, frame, flags).is_ok();
     }
     let mut page = alloc::vec![0u8; PAGE as usize];
-    unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(frame) as *const u8, page.as_mut_ptr(), PAGE as usize) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            phys_to_virt(frame) as *const u8,
+            page.as_mut_ptr(),
+            PAGE as usize,
+        )
+    };
     let _ = space.unmap(va);
     super::release_frame(frame); // one user fewer (never the last: others still map it)
     map_fresh(space, va, flags, &page).is_ok()
@@ -1462,7 +2146,15 @@ fn ensure_family(p: &mut Proc) {
     let pid = p.pid;
     let l = p.linux.as_mut().unwrap();
     if l.procs.is_empty() {
-        l.procs.push(PInfo { pid, parent: None, state: PState::Running, shares: false, pgid: pid, sid: pid });
+        l.procs.push(PInfo {
+            pid,
+            parent: None,
+            state: PState::Running,
+            shares: false,
+            pgid: pid,
+            sid: pid,
+            exe: None,
+        });
         l.swaps.push(Swap::default());
         l.cur = 0;
     }
@@ -1470,14 +2162,32 @@ fn ensure_family(p: &mut Proc) {
 
 /// Make process `k` the running one: its tables into `Linux` and `Proc`, the old one's out.
 fn enter(p: &mut Proc, k: usize) {
-    let Proc { linux, space, heap_next, heap_used, .. } = p;
+    let Proc {
+        linux,
+        space,
+        heap_next,
+        heap_used,
+        ..
+    } = p;
     let l = linux.as_mut().unwrap();
     if l.cur == k || k >= l.swaps.len() {
         return;
     }
     let cur = l.cur;
     use core::mem::take;
-    l.swaps[cur] = Swap { files: take(&mut l.files), dirs: take(&mut l.dirs), epolls: take(&mut l.epolls), brk_start: l.brk_start, brk: l.brk, code: take(&mut l.code), actions: take(&mut l.actions), space: Some(*space), heap_next: *heap_next, heap_used: *heap_used, cwd: take(&mut l.cwd) };
+    l.swaps[cur] = Swap {
+        files: take(&mut l.files),
+        dirs: take(&mut l.dirs),
+        epolls: take(&mut l.epolls),
+        brk_start: l.brk_start,
+        brk: l.brk,
+        code: take(&mut l.code),
+        actions: take(&mut l.actions),
+        space: Some(*space),
+        heap_next: *heap_next,
+        heap_used: *heap_used,
+        cwd: take(&mut l.cwd),
+    };
     let n = take(&mut l.swaps[k]);
     l.files = n.files;
     l.dirs = n.dirs;
@@ -1520,7 +2230,9 @@ fn stop_borrowing(l: &mut Linux, k: usize) {
 
 /// Has the vfork child `k` let go of its parent's memory (so the parent can go on)?
 fn released(l: &Linux, k: usize) -> bool {
-    l.procs.get(k).is_none_or(|i| !i.shares || i.state != PState::Running)
+    l.procs
+        .get(k)
+        .is_none_or(|i| !i.shares || i.state != PState::Running)
 }
 
 /// End process `k` of the family (not process 0: that ends the whole run) with wait
@@ -1537,19 +2249,19 @@ fn end_process(l: &mut Linux, k: usize, status: u32) {
     // Its descriptors close (pipe ends count down, so readers see the end).
     for f in swap.files.into_iter().flatten() {
         match f.kind {
-            Kind::PipeR(i) | Kind::PipeW(i) => {
-                if let Some(Some(pp)) = l.pipes.get_mut(i) {
-                    if matches!(f.kind, Kind::PipeR(_)) {
-                        pp.readers = pp.readers.saturating_sub(1);
-                    } else {
-                        pp.writers = pp.writers.saturating_sub(1);
-                    }
-                    if pp.readers == 0 && pp.writers == 0 {
-                        l.pipes[i] = None;
-                    }
+            Kind::PipeR(_) | Kind::PipeW(_) | Kind::Pair(..) => release_pipe_ends(l, f.kind),
+            _ => {}
+        }
+        // A private-folder file it changed and nobody else holds: saved at the family's next
+        // system call (the store is reached only unlocked).
+        if let Some(h) = f.home {
+            if alloc::sync::Arc::strong_count(&h) == 1 {
+                let mut g = h.lock();
+                if g.dirty && !g.key.is_empty() && l.unsaved.len() < 64 {
+                    g.dirty = false;
+                    l.unsaved.push((g.key.clone(), core::mem::take(&mut g.buf)));
                 }
             }
-            _ => {}
         }
     }
     // Its memory.
@@ -1567,7 +2279,11 @@ fn end_process(l: &mut Linux, k: usize, status: u32) {
     if let Some(pk) = l.procs[k].parent {
         // A waiting thread of the parent first (the running thread may be the child's own,
         // ending now); else the parent's running thread.
-        if let Some(t) = l.others.iter_mut().find(|t| t.proc == pk && t.wait != Wait::Exited) {
+        if let Some(t) = l
+            .others
+            .iter_mut()
+            .find(|t| t.proc == pk && t.wait != Wait::Exited)
+        {
             t.sigpending |= bit(17);
         } else if pk == l.cur {
             l.sigpending |= bit(17);
@@ -1581,7 +2297,15 @@ fn end_process(l: &mut Linux, k: usize, status: u32) {
 fn exit_process(p: &mut Proc, status: u32) -> i64 {
     let k = p.linux.as_ref().unwrap().cur;
     if k == 0 || p.linux.as_ref().unwrap().procs.is_empty() {
-        EXIT_CODE.store(((status >> 8) & 0xFF) as u64 | if status & 0x7F != 0 { 128 + (status & 0x7F) as u64 } else { 0 }, Ordering::Relaxed);
+        EXIT_CODE.store(
+            ((status >> 8) & 0xFF) as u64
+                | if status & 0x7F != 0 {
+                    128 + (status & 0x7F) as u64
+                } else {
+                    0
+                },
+            Ordering::Relaxed,
+        );
         return i64::MIN + 2;
     }
     // Leave the dying process's page tables before they go.
@@ -1626,22 +2350,45 @@ fn runtime_tool(t: &str) -> Option<&'static [u8]> {
     cells::read(&alloc::format!("{}/bin/{}", RUNTIME_CELL, t)).or_else(|| {
         let list = cells::read(&alloc::format!("{}/bin/applets", RUNTIME_CELL))?;
         let known = core::str::from_utf8(list).ok()?.lines().any(|x| x == t);
-        known.then(|| cells::read(&alloc::format!("{}/bin/busybox", RUNTIME_CELL))).flatten()
+        known
+            .then(|| cells::read(&alloc::format!("{}/bin/busybox", RUNTIME_CELL)))
+            .flatten()
     })
 }
 
 /// /bin/x, /usr/bin/x, /sbin/x, /usr/sbin/x → x.
 fn tool_name(path: &str) -> Option<&str> {
-    path.strip_prefix("/usr/bin/").or_else(|| path.strip_prefix("/bin/")).or_else(|| path.strip_prefix("/usr/sbin/")).or_else(|| path.strip_prefix("/sbin/"))
+    path.strip_prefix("/usr/bin/")
+        .or_else(|| path.strip_prefix("/bin/"))
+        .or_else(|| path.strip_prefix("/usr/sbin/"))
+        .or_else(|| path.strip_prefix("/sbin/"))
 }
 
 fn exec_target(p: &Proc, space: Space, path: &str) -> Result<&'static [u8], i64> {
-    let bytes = if let Some(rel) = path.strip_prefix("/cell/") {
+    let own = p
+        .linux
+        .as_ref()
+        .and_then(|l| l.procs.get(l.cur))
+        .and_then(|i| i.exe.as_ref())
+        .map(|e| e.0);
+    let bytes = if path == "/proc/self/exe" || path == "/proc/thread-self/exe" {
+        // The program this process runs: runtimes start copies of themselves this way (Bun
+        // runs ripgrep so, BusyBox its applets).
+        own.or_else(|| super::program_elf(&p.name))
+    } else if path == "/cell/app.elf" {
+        // The cell's program (another cell's when its manifest names one with `program`).
+        super::program_elf(&p.name)
+    } else if let Some(rel) = path.strip_prefix("/cell/") {
         if rel.is_empty() || rel.contains("..") || rel == "manifest.toml" {
             return Err(EACCES_);
         }
         cells::read(&alloc::format!("{}/{}", p.name, rel))
-    } else if let Some(t) = path.strip_prefix("/usr/bin/").or_else(|| path.strip_prefix("/bin/")).or_else(|| path.strip_prefix("/usr/sbin/")).or_else(|| path.strip_prefix("/sbin/")) {
+    } else if let Some(t) = path
+        .strip_prefix("/usr/bin/")
+        .or_else(|| path.strip_prefix("/bin/"))
+        .or_else(|| path.strip_prefix("/usr/sbin/"))
+        .or_else(|| path.strip_prefix("/sbin/"))
+    {
         if t.is_empty() || t.contains('/') {
             return Err(ENOENT);
         }
@@ -1665,7 +2412,13 @@ fn exec_target(p: &Proc, space: Space, path: &str) -> Result<&'static [u8], i64>
 
 /// execve: replace the running process's program with a signed one. Returns the start-up
 /// registers (the caller resumes the thread there).
-fn exec(p: &mut Proc, space: Space, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<Ctx, i64> {
+fn exec(
+    p: &mut Proc,
+    space: Space,
+    path_ptr: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> Result<Ctx, i64> {
     if p.caps & super::CAP_PROCESSES == 0 {
         return Err(ENOSYS_);
     }
@@ -1674,10 +2427,17 @@ fn exec(p: &mut Proc, space: Space, path_ptr: u64, argv_ptr: u64, envp_ptr: u64)
     let mut argv = read_strings(space, argv_ptr, &mut total)?;
     let envp = read_strings(space, envp_ptr, &mut total)?;
     let mut elf = exec_target(p, space, &path)?;
+    let mut exe_path = path.clone();
     // A script: "#!interpreter [arg]" (one level).
     if elf.starts_with(b"#!") {
-        let line_end = elf.iter().position(|&b| b == b'\n').unwrap_or(elf.len()).min(256);
-        let line = core::str::from_utf8(&elf[2..line_end]).map_err(|_| -8i64)?.trim();
+        let line_end = elf
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(elf.len())
+            .min(256);
+        let line = core::str::from_utf8(&elf[2..line_end])
+            .map_err(|_| -8i64)?
+            .trim();
         let mut it = line.splitn(2, ' ');
         let interp = it.next().unwrap_or("");
         let opt = it.next().map(|x| String::from(x.trim()));
@@ -1690,6 +2450,7 @@ fn exec(p: &mut Proc, space: Space, path_ptr: u64, argv_ptr: u64, envp_ptr: u64)
         a.extend(argv.into_iter().skip(1));
         argv = a;
         elf = ielf;
+        exe_path = String::from(interp);
     }
     if !elf.starts_with(b"\x7fELF") {
         return Err(-8); // ENOEXEC
@@ -1713,7 +2474,13 @@ fn exec(p: &mut Proc, space: Space, path_ptr: u64, argv_ptr: u64, envp_ptr: u64)
         }
         stop_borrowing(l, k);
         // Files marked close-on-exec close; handlers reset (ignored signals stay ignored).
-        let doomed: Vec<u64> = l.files.iter().enumerate().filter(|(_, f)| f.as_ref().is_some_and(|f| f.cloexec)).map(|(i, _)| i as u64).collect();
+        let doomed: Vec<u64> = l
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.as_ref().is_some_and(|f| f.cloexec))
+            .map(|(i, _)| i as u64)
+            .collect();
         for fd in doomed {
             if close_simple(l, fd).is_err() {
                 l.files[fd as usize] = None; // a socket or unsaved file: just dropped
@@ -1731,24 +2498,52 @@ fn exec(p: &mut Proc, space: Space, path_ptr: u64, argv_ptr: u64, envp_ptr: u64)
         l.brk = img.brk;
         l.code = img.code;
         l.others.retain(|t| t.proc != k); // other threads of the old program end
+        let exe_path = if exe_path.starts_with("/proc/") {
+            l.procs[k]
+                .exe
+                .as_ref()
+                .map_or_else(|| String::from("/cell/app.elf"), |e| e.1.clone())
+        } else {
+            exe_path
+        };
+        l.procs[k].exe = Some((elf, exe_path));
     }
     p.space = img.space;
     p.heap_next = HEAP_REGION + (random::u64() % (1 << 18)) * PAGE;
     p.heap_used = 0;
     unsafe { img.space.activate() };
-    Ok(Ctx { rip: img.rip, rsp: img.rsp, rflags: 0x202, ..Default::default() })
+    Ok(Ctx {
+        rip: img.rip,
+        rsp: img.rsp,
+        rflags: 0x202,
+        ..Default::default()
+    })
 }
 
 /// fork / vfork / clone without CLONE_VM's thread semantics: a new process in the family.
 /// `shared`: the child runs on the parent's memory itself (vfork, posix_spawn) until it runs
 /// another program; otherwise it maps the parent's pages read-only and copies on write.
 /// Either way the calling thread waits until the child runs another program or ends.
-fn fork(p: &mut Proc, space: Space, f: &SyscallFrame, shared: bool, stack: u64, flags: u64) -> Result<i64, i64> {
+fn fork(
+    p: &mut Proc,
+    space: Space,
+    f: &SyscallFrame,
+    shared: bool,
+    stack: u64,
+    flags: u64,
+) -> Result<i64, i64> {
     if p.caps & super::CAP_PROCESSES == 0 {
         return Err(ENOSYS_);
     }
     ensure_family(p);
-    let running = p.linux.as_ref().unwrap().procs.iter().filter(|i| i.state == PState::Running).count();
+    let running = p
+        .linux
+        .as_ref()
+        .unwrap()
+        .procs
+        .iter()
+        .filter(|i| i.state == PState::Running)
+        .count();
     if running >= MAX_PROCS {
         return Err(EAGAIN);
     }
@@ -1759,10 +2554,18 @@ fn fork(p: &mut Proc, space: Space, f: &SyscallFrame, shared: bool, stack: u64, 
     } else {
         let cs = super::new_user_space().map_err(|_| -12i64)?;
         // Pages still shared from an earlier fork are read-only now but writable really.
-        let pending: alloc::collections::BTreeMap<u64, u64> = COW.lock().iter().find(|(r, _)| *r == space.root).map(|(_, m)| m.clone()).unwrap_or_default();
+        let pending: alloc::collections::BTreeMap<u64, u64> = COW
+            .lock()
+            .iter()
+            .find(|(r, _)| *r == space.root)
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default();
         for (va, pte) in super::user_pages(space) {
             let frame = pte & vmm::ADDR_MASK;
-            let fl = pending.get(&va).copied().unwrap_or(pte & (USER | WRITABLE | NO_EXECUTE));
+            let fl = pending
+                .get(&va)
+                .copied()
+                .unwrap_or(pte & (USER | WRITABLE | NO_EXECUTE));
             let ro = fl & !WRITABLE;
             if cs.map(va, frame, ro).is_err() {
                 super::destroy(cs);
@@ -1777,9 +2580,12 @@ fn fork(p: &mut Proc, space: Space, f: &SyscallFrame, shared: bool, stack: u64, 
             }
         }
         unsafe { space.activate() }; // the parent's old writable mappings leave the TLB
-        // Reserved-but-untouched memory stays reserved in the child.
-        let regions = with_lazy(space, |z| z.regions.clone());
-        with_lazy(cs, |z| z.regions = regions);
+                                     // Reserved-but-untouched memory stays reserved in the child.
+        let (regions, files) = with_lazy(space, |z| (z.regions.clone(), z.files.clone()));
+        with_lazy(cs, |z| {
+            z.regions = regions;
+            z.files = files;
+        });
         cs
     };
     let l = p.linux.as_mut().unwrap();
@@ -1791,22 +2597,66 @@ fn fork(p: &mut Proc, space: Space, f: &SyscallFrame, shared: bool, stack: u64, 
     // Descriptors: copies (pipes count their ends); ones that can't be shared stay behind.
     let mut files = Vec::new();
     for fd in 0..l.files.len() as u64 {
-        files.push(if file_of(l, fd).is_some() { dup_file(l, fd).ok().map(|mut x| { x.cloexec = file_of(l, fd).is_some_and(|o| o.cloexec); x }) } else { None });
+        files.push(if file_of(l, fd).is_some() {
+            dup_file(l, fd).ok().map(|mut x| {
+                x.cloexec = file_of(l, fd).is_some_and(|o| o.cloexec);
+                x
+            })
+        } else {
+            None
+        });
     }
     let k = l.procs.len();
     let (pgid, sid) = (l.procs[parent_k].pgid, l.procs[parent_k].sid);
-    l.procs.push(PInfo { pid, parent: Some(parent_k), state: PState::Running, shares: shared, pgid, sid });
-    l.swaps.push(Swap { files, dirs: Vec::new(), epolls: Vec::new(), brk_start: l.brk_start, brk: l.brk, code: l.code.clone(), actions: l.actions.clone(), space: Some(child_space), heap_next: p.heap_next, heap_used: 0, cwd: l.cwd.clone() });
+    let exe = l.procs[parent_k].exe.clone();
+    l.procs.push(PInfo {
+        pid,
+        parent: Some(parent_k),
+        state: PState::Running,
+        shares: shared,
+        pgid,
+        sid,
+        exe,
+    });
+    l.swaps.push(Swap {
+        files,
+        dirs: Vec::new(),
+        epolls: Vec::new(),
+        brk_start: l.brk_start,
+        brk: l.brk,
+        code: l.code.clone(),
+        actions: l.actions.clone(),
+        space: Some(child_space),
+        heap_next: p.heap_next,
+        heap_used: 0,
+        cwd: l.cwd.clone(),
+    });
     l.processes_made += 1;
     // The child's one thread: where the parent was, with fork returning 0.
     let mut ctx = frame_ctx(f, 0);
     if stack != 0 {
         ctx.rsp = stack;
     }
-    let fs_base = if flags & 0x80000 != 0 { f.r8 } else { l.fs_base };
+    let fs_base = if flags & 0x80000 != 0 {
+        f.r8
+    } else {
+        l.fs_base
+    };
     let clear_tid = if flags & 0x200000 != 0 { f.r10 } else { 0 };
     let sigmask = l.sigmask;
-    l.others.push(Thread { tid: pid, ctx, fx: clean_fx(), fs_base, clear_tid, wait: Wait::Ready, sigmask, sigpending: 0, altstack: (0, 0), proc: k, suspend_mask: None });
+    l.others.push(Thread {
+        tid: pid,
+        ctx,
+        fx: clean_fx(),
+        fs_base,
+        clear_tid,
+        wait: Wait::Ready,
+        sigmask,
+        sigpending: 0,
+        altstack: (0, 0),
+        proc: k,
+        suspend_mask: None,
+    });
     if flags & 0x100000 != 0 && f.rdx != 0 {
         copy_to_user(space, f.rdx, &pid.to_le_bytes())?; // CLONE_PARENT_SETTID
     }
@@ -1827,17 +2677,30 @@ fn fork(p: &mut Proc, space: Space, f: &SyscallFrame, shared: bool, stack: u64, 
 }
 
 /// wait4(pid, status, options): collect an ended child.
-fn wait_child(p: &mut Proc, space: Space, want: i64, status_ptr: u64, options: u64) -> Result<i64, i64> {
+fn wait_child(
+    p: &mut Proc,
+    space: Space,
+    want: i64,
+    status_ptr: u64,
+    options: u64,
+) -> Result<i64, i64> {
     ensure_family(p);
     let l = p.linux.as_mut().unwrap();
     let me = l.cur;
     let pid = if want > 0 { Some(want as u32) } else { None };
-    let mine: Vec<usize> = (0..l.procs.len()).filter(|&k| l.procs[k].parent == Some(me) && pid.is_none_or(|x| l.procs[k].pid == x)).collect();
+    let mine: Vec<usize> = (0..l.procs.len())
+        .filter(|&k| l.procs[k].parent == Some(me) && pid.is_none_or(|x| l.procs[k].pid == x))
+        .collect();
     if mine.iter().all(|&k| l.procs[k].state == PState::Reaped) {
         return Err(-10); // ECHILD
     }
-    if let Some(&k) = mine.iter().find(|&&k| matches!(l.procs[k].state, PState::Zombie(_))) {
-        let PState::Zombie(st) = l.procs[k].state else { unreachable!() };
+    if let Some(&k) = mine
+        .iter()
+        .find(|&&k| matches!(l.procs[k].state, PState::Zombie(_)))
+    {
+        let PState::Zombie(st) = l.procs[k].state else {
+            unreachable!()
+        };
         l.procs[k].state = PState::Reaped;
         if status_ptr != 0 {
             copy_to_user(space, status_ptr, &st.to_le_bytes())?;
@@ -1861,7 +2724,9 @@ pub enum Delivery {
 
 /// Is a signal waiting that the running thread doesn't block?
 pub fn signal_due(p: &Proc) -> bool {
-    p.linux.as_ref().is_some_and(|l| l.sigpending & !l.sigmask != 0)
+    p.linux
+        .as_ref()
+        .is_some_and(|l| l.sigpending & !l.sigmask != 0)
 }
 
 /// Raise `sig` for the running thread.
@@ -1874,9 +2739,31 @@ fn raise(l: &mut Linux, sig: u64) {
 /// Deliver the first pending, unblocked signal to the thread whose registers are `ctx` and
 /// whose SIMD state is `fx`: build Linux's signal frame on its stack and point it at the
 /// handler. Ignored signals are dropped; a default action that ends the program says so.
+/// The next signal due would end a child process (not the family's first): that must
+/// happen on the thread-switch path, which ends just that process (see `switch`).
+pub fn child_would_end(p: &mut Proc) -> bool {
+    let Some(l) = p.linux.as_mut() else {
+        return false;
+    };
+    let due = l.sigpending & !l.sigmask;
+    if l.cur == 0 || due == 0 {
+        return false;
+    }
+    let sig = due.trailing_zeros() as u64 + 1;
+    let act = l.actions[sig as usize];
+    let ends = !(act.handler == SIG_IGN || (act.handler == 0 && !default_ends(sig)))
+        && (act.handler == 0 || act.flags & SA_SIGINFO_RESTORER == 0);
+    if ends {
+        l.pending = Some(Wait::Ready); // the thread gives up the CPU, ready to run
+    }
+    ends
+}
+
 pub fn deliver(p: &mut Proc, space: Space, ctx: &mut Ctx, fx: &[u8; FX_MAX]) -> Delivery {
     loop {
-        let Some(l) = p.linux.as_mut() else { return Delivery::None };
+        let Some(l) = p.linux.as_mut() else {
+            return Delivery::None;
+        };
         let due = l.sigpending & !l.sigmask;
         if due == 0 {
             return Delivery::None;
@@ -1891,14 +2778,22 @@ pub fn deliver(p: &mut Proc, space: Space, ctx: &mut Ctx, fx: &[u8; FX_MAX]) -> 
             // Default action, or a handler without a way back (Linux requires a restorer).
             EXIT_CODE.store(128 + sig, Ordering::Relaxed);
             if p.exit_message.is_none() {
-                p.exit_message = Some(alloc::format!("ended by signal {} ({})", sig, sig_name(sig)));
+                p.exit_message = Some(alloc::format!(
+                    "ended by signal {} ({})",
+                    sig,
+                    sig_name(sig)
+                ));
             }
             return Delivery::End;
         }
         // Where the frame goes: the alternate stack if asked for and not already on it.
         let (alt_sp, alt_size) = l.altstack;
         let on_alt = alt_size != 0 && ctx.rsp > alt_sp && ctx.rsp <= alt_sp + alt_size;
-        let mut sp = if act.flags & SA_ONSTACK != 0 && alt_size != 0 && !on_alt { alt_sp + alt_size } else { ctx.rsp.wrapping_sub(128) };
+        let mut sp = if act.flags & SA_ONSTACK != 0 && alt_size != 0 && !on_alt {
+            alt_sp + alt_size
+        } else {
+            ctx.rsp.wrapping_sub(128)
+        };
         // The SIMD state, as Linux lays it out: an XSAVE area with its software bytes and the
         // closing magic word (glibc and the program read it back), or an FXSAVE image.
         let xcr0 = XSAVE_FEATURES.load(Ordering::Relaxed);
@@ -1927,21 +2822,33 @@ pub fn deliver(p: &mut Proc, space: Space, ctx: &mut Ctx, fx: &[u8; FX_MAX]) -> 
             f[o..o + 8].copy_from_slice(&1u64.to_le_bytes()); // UC_FP_XSTATE
         }
         f[o + 16..o + 24].copy_from_slice(&alt_sp.to_le_bytes());
-        f[o + 24..o + 28].copy_from_slice(&(if alt_size == 0 { 2u32 } else if on_alt { 1 } else { 0 }).to_le_bytes());
+        f[o + 24..o + 28].copy_from_slice(
+            &(if alt_size == 0 {
+                2u32
+            } else if on_alt {
+                1
+            } else {
+                0
+            })
+            .to_le_bytes(),
+        );
         f[o + 32..o + 40].copy_from_slice(&alt_size.to_le_bytes());
         let m = o + 40;
-        let regs = [ctx.r8, ctx.r9, ctx.r10, ctx.r11, ctx.r12, ctx.r13, ctx.r14, ctx.r15, ctx.rdi, ctx.rsi, ctx.rbp, ctx.rbx, ctx.rdx, ctx.rax, ctx.rcx, ctx.rsp, ctx.rip, ctx.rflags];
+        let regs = [
+            ctx.r8, ctx.r9, ctx.r10, ctx.r11, ctx.r12, ctx.r13, ctx.r14, ctx.r15, ctx.rdi, ctx.rsi,
+            ctx.rbp, ctx.rbx, ctx.rdx, ctx.rax, ctx.rcx, ctx.rsp, ctx.rip, ctx.rflags,
+        ];
         for (k, v) in regs.iter().enumerate() {
             f[m + k * 8..m + k * 8 + 8].copy_from_slice(&v.to_le_bytes());
         }
         f[m + 144..m + 146].copy_from_slice(&0x23u16.to_le_bytes()); // cs
         f[m + 150..m + 152].copy_from_slice(&0x1Bu16.to_le_bytes()); // ss
-        // The mask to restore after the handler: the one from before rt_sigsuspend, if any.
+                                                                     // The mask to restore after the handler: the one from before rt_sigsuspend, if any.
         let back = l.suspend_mask.take().unwrap_or(l.sigmask);
         f[m + 176..m + 184].copy_from_slice(&back.to_le_bytes()); // oldmask
         f[m + 184..m + 192].copy_from_slice(&fx_at.to_le_bytes()); // fpstate
         f[o + 296..o + 304].copy_from_slice(&back.to_le_bytes()); // uc_sigmask
-        // siginfo: signo, errno, code (SI_TKILL), pid.
+                                                                  // siginfo: signo, errno, code (SI_TKILL), pid.
         let i = 8 + 304;
         f[i..i + 4].copy_from_slice(&(sig as i32).to_le_bytes());
         f[i + 8..i + 12].copy_from_slice(&(-6i32).to_le_bytes());
@@ -1949,11 +2856,19 @@ pub fn deliver(p: &mut Proc, space: Space, ctx: &mut Ctx, fx: &[u8; FX_MAX]) -> 
         if copy_to_user(space, fx_at, &fp).is_err() || copy_to_user(space, sp, &f).is_err() {
             // No room for the frame: Linux ends the program with SIGSEGV.
             EXIT_CODE.store(128 + 11, Ordering::Relaxed);
-            p.exit_message = Some(alloc::format!("couldn't deliver signal {} (no stack room): ended", sig));
+            p.exit_message = Some(alloc::format!(
+                "couldn't deliver signal {} (no stack room): ended",
+                sig
+            ));
             return Delivery::End;
         }
         let l = p.linux.as_mut().unwrap();
-        l.sigmask |= act.mask | if act.flags & SA_NODEFER == 0 { bit(sig) } else { 0 };
+        l.sigmask |= act.mask
+            | if act.flags & SA_NODEFER == 0 {
+                bit(sig)
+            } else {
+                0
+            };
         l.sigmask &= !UNBLOCKABLE;
         if act.flags & SA_RESETHAND != 0 {
             l.actions[sig as usize] = SigAction::default();
@@ -2016,7 +2931,8 @@ pub fn sigreturn(p: &mut Proc, space: Space, rsp: u64) -> Result<(Ctx, [u8; FX_M
             let size = FX_SIZE.load(Ordering::Relaxed) as usize;
             let w = |a: usize| u32::from_le_bytes(fx[a..a + 4].try_into().unwrap());
             let mut bv = 0b11u64;
-            if w(464) == FP_XSTATE_MAGIC1 && w(468) as usize == size + 4 && w(480) as usize == size {
+            if w(464) == FP_XSTATE_MAGIC1 && w(468) as usize == size + 4 && w(480) as usize == size
+            {
                 let ext = copy_from_user(space, fpstate + 512, (size - 512 + 4) as u64)?;
                 if u32::from_le_bytes(ext[size - 512..].try_into().unwrap()) == FP_XSTATE_MAGIC2 {
                     let user_bv = u64::from_le_bytes(ext[0..8].try_into().unwrap());
@@ -2042,6 +2958,23 @@ const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
 const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 
 /// The store namespace of a Linux app's private folder.
+/// Files a dead child process left changed: the caller saves them, unlocked.
+pub fn take_unsaved(p: &mut Proc) -> Vec<(String, Vec<u8>)> {
+    p.linux
+        .as_mut()
+        .map(|l| core::mem::take(&mut l.unsaved))
+        .unwrap_or_default()
+}
+
+/// Save them (the store is reached here, with the process table unlocked).
+pub fn save_unsaved(ns: &str, files: Vec<(String, Vec<u8>)>) {
+    for (key, data) in files {
+        if crate::storage::put(ns, &key, &data).is_ok() {
+            touch(ns, &key, None);
+        }
+    }
+}
+
 pub fn folder(name: &str) -> String {
     alloc::format!("linux:{}", name)
 }
@@ -2051,45 +2984,94 @@ pub fn folder(name: &str) -> String {
 pub fn run_later(ns: &str, l: &Later) -> Outcome {
     use crate::storage;
     match l {
-        Later::Connect { fd, host, port, nonblock } => {
+        Later::Connect {
+            fd,
+            host,
+            port,
+            nonblock,
+        } => {
             let c = match net::open(host, *port) {
                 Ok(c) => c,
-                Err(_) => return Outcome::Connected { fd: *fd, conn: None, result: ECONNREFUSED },
+                Err(_) => {
+                    return Outcome::Connected {
+                        fd: *fd,
+                        conn: None,
+                        result: ECONNREFUSED,
+                    }
+                }
             };
             if *nonblock {
-                return Outcome::Connected { fd: *fd, conn: Some(c), result: EINPROGRESS };
+                return Outcome::Connected {
+                    fd: *fd,
+                    conn: Some(c),
+                    result: EINPROGRESS,
+                };
             }
             let end = time::now_us() + CONNECT_TIMEOUT_US;
             loop {
                 match net::state(c) {
-                    Ok(net::ST_OPEN) | Ok(net::ST_CLOSED) => return Outcome::Connected { fd: *fd, conn: Some(c), result: 0 },
+                    Ok(net::ST_OPEN) | Ok(net::ST_CLOSED) => {
+                        return Outcome::Connected {
+                            fd: *fd,
+                            conn: Some(c),
+                            result: 0,
+                        }
+                    }
                     Ok(net::ST_FAILED) | Ok(net::ST_NONE) | Err(_) => {
                         net::close(c);
-                        return Outcome::Connected { fd: *fd, conn: None, result: ECONNREFUSED };
+                        return Outcome::Connected {
+                            fd: *fd,
+                            conn: None,
+                            result: ECONNREFUSED,
+                        };
                     }
                     _ => {}
                 }
                 if time::now_us() > end {
                     net::close(c);
-                    return Outcome::Connected { fd: *fd, conn: None, result: -110 };
+                    return Outcome::Connected {
+                        fd: *fd,
+                        conn: None,
+                        result: -110,
+                    };
                 }
                 net_wait(10_000);
             }
         }
-        Later::Send { conn, data, nonblock } => {
+        Later::Send {
+            conn,
+            data,
+            nonblock,
+        } => {
             let end = time::now_us() + BLOCK_LIMIT_US;
             let mut sent = 0;
             loop {
                 match net::state(*conn) {
                     Ok(net::ST_OPEN) => {}
                     Ok(net::ST_CLOSED) | Ok(net::ST_FAILED) | Ok(net::ST_NONE) | Err(_) => {
-                        return if sent > 0 { Outcome::Ok(sent as i64) } else { Outcome::Err(EPIPE) };
+                        return if sent > 0 {
+                            Outcome::Ok(sent as i64)
+                        } else {
+                            Outcome::Err(EPIPE)
+                        };
                     }
-                    _ => return if *nonblock { Outcome::Err(EAGAIN) } else { Outcome::Err(ENOTCONN) },
+                    _ => {
+                        return if *nonblock {
+                            Outcome::Err(EAGAIN)
+                        } else {
+                            Outcome::Err(ENOTCONN)
+                        }
+                    }
                 }
                 match net::send(*conn, &data[sent..]) {
                     Ok(n) => sent += n,
-                    Err(_) => return if sent > 0 { Outcome::Ok(sent as i64) } else { Outcome::Err(EPIPE) },
+                    Err(_) => {
+                        return if sent > 0 {
+                            Outcome::Ok(sent as i64)
+                        } else {
+                            Outcome::Err(EPIPE)
+                        }
+                    }
                 }
                 if sent >= data.len() || (*nonblock && sent > 0) {
                     return Outcome::Ok(sent as i64);
@@ -2098,12 +3080,21 @@ pub fn run_later(ns: &str, l: &Later) -> Outcome {
                     return Outcome::Err(EAGAIN);
                 }
                 if time::now_us() > end {
-                    return if sent > 0 { Outcome::Ok(sent as i64) } else { Outcome::Err(EAGAIN) };
+                    return if sent > 0 {
+                        Outcome::Ok(sent as i64)
+                    } else {
+                        Outcome::Err(EAGAIN)
+                    };
                 }
                 net_wait(5_000);
             }
         }
-        Later::Recv { conn, max, buf, nonblock } => {
+        Later::Recv {
+            conn,
+            max,
+            buf,
+            nonblock,
+        } => {
             let end = time::now_us() + BLOCK_LIMIT_US;
             loop {
                 match net::recv(*conn, *max) {
@@ -2136,18 +3127,48 @@ pub fn run_later(ns: &str, l: &Later) -> Outcome {
             Ok(text) => Outcome::Generated { data: text },
             Err(e) => Outcome::Err(e),
         },
-        Later::RepoPush { fd, repo, prefix, author, request, buf, n } => {
+        Later::RepoPush {
+            fd,
+            repo,
+            prefix,
+            author,
+            request,
+            buf,
+            n,
+        } => {
             let text = match repo_push(ns, repo, prefix, author, request) {
                 Ok(id) => alloc::format!("ok {}\n", id),
                 Err(e) => alloc::format!("refused: {}\n", e),
             };
-            Outcome::RepoDone { fd: *fd, text: text.into_bytes(), buf: *buf, n: *n }
+            Outcome::RepoDone {
+                fd: *fd,
+                text: text.into_bytes(),
+                buf: *buf,
+                n: *n,
+            }
         }
-        Later::EpollWait { epfd, out, max, timeout_us, conns } => {
+        Later::EpollWait {
+            epfd,
+            out,
+            max,
+            timeout_us,
+            conns,
+        } => {
             let fresh = conns.iter().map(|&(i, c)| (i, c, readiness(c))).collect();
-            Outcome::EpollReady { fresh, epfd: *epfd, out: *out, max: *max, timeout_us: *timeout_us }
+            Outcome::EpollReady {
+                fresh,
+                epfd: *epfd,
+                out: *out,
+                max: *max,
+                timeout_us: *timeout_us,
+            }
         }
-        Later::Poll { fds, ready, ptr, timeout_us } => {
+        Later::Poll {
+            fds,
+            ready,
+            ptr,
+            timeout_us,
+        } => {
             let end = timeout_us.map(|t| time::now_us().saturating_add(t));
             loop {
                 let mut out: Vec<(usize, i16)> = ready.clone();
@@ -2170,7 +3191,10 @@ pub fn run_later(ns: &str, l: &Later) -> Outcome {
                 }
                 let n = out.iter().filter(|(_, e)| *e != 0).count();
                 if n > 0 || end.is_some_and(|e| time::now_us() >= e) {
-                    return Outcome::Polled { revents: out, ptr: *ptr };
+                    return Outcome::Polled {
+                        revents: out,
+                        ptr: *ptr,
+                    };
                 }
                 let left = end.map_or(BLOCK_LIMIT_US, |e| e.saturating_sub(time::now_us()));
                 net_wait(left.min(5_000).max(1));
@@ -2190,51 +3214,185 @@ pub fn run_later(ns: &str, l: &Later) -> Outcome {
             if !creating && flags & 0xC0 == 0xC0 {
                 return Outcome::Err(EEXIST);
             }
-            let buf = if flags & 0x200 != 0 && flags & 3 != 0 { Vec::new() } else { existing.unwrap_or_default() };
+            let buf = if flags & 0x200 != 0 && flags & 3 != 0 {
+                Vec::new()
+            } else {
+                existing.unwrap_or_default()
+            };
             if creating || (flags & 0x200 != 0 && flags & 3 != 0) {
+                if is_folder(ns, key) {
+                    return Outcome::Err(EISDIR);
+                }
                 if storage::put(ns, key, &buf).is_err() {
                     return Outcome::Err(EROFS); // no NOVA store on this machine
                 }
+                touch(ns, key, None);
             }
-            Outcome::Opened { key: key.clone(), buf, flags: *flags }
+            Outcome::Opened {
+                key: key.clone(),
+                buf,
+                flags: *flags,
+            }
         }
         Later::Flush { key, data } => match storage::put(ns, key, data) {
-            Ok(()) => Outcome::Ok(0),
+            Ok(()) => {
+                touch(ns, key, None);
+                Outcome::Ok(0)
+            }
             Err(_) => Outcome::Err(-28),
         },
         Later::Unlink { key } => match storage::delete(ns, key) {
-            Ok(true) => Outcome::Ok(0),
+            Ok(true) => {
+                forget_time(ns, key);
+                Outcome::Ok(0)
+            }
+            Ok(false) if is_folder(ns, key) => Outcome::Err(EISDIR),
             Ok(false) => Outcome::Err(ENOENT),
             Err(_) => Outcome::Err(EROFS),
         },
         Later::Rename { from, to } => {
-            let Some(v) = storage::get(ns, from) else { return Outcome::Err(ENOENT) };
+            let Some(v) = storage::get(ns, from) else {
+                return rename_folder(ns, from, to);
+            };
+            if is_folder(ns, to) {
+                return Outcome::Err(EISDIR);
+            }
             if storage::put(ns, to, &v).is_err() {
                 return Outcome::Err(EROFS);
             }
             let _ = storage::delete(ns, from);
+            let t = mtime_of(ns, from);
+            touch(ns, to, Some(t));
+            forget_time(ns, from);
             Outcome::Ok(0)
+        }
+        Later::Mkdir { key } => {
+            if key.is_empty() || storage::get(ns, key).is_some() || is_folder(ns, key) {
+                return Outcome::Err(EEXIST);
+            }
+            if let Some((parent, _)) = key.rsplit_once('/') {
+                if storage::get(ns, parent).is_some() {
+                    return Outcome::Err(ENOTDIR);
+                }
+                if !is_folder(ns, parent) {
+                    return Outcome::Err(ENOENT);
+                }
+            }
+            // An empty folder is kept as a marker record "<folder>/" (no value).
+            match storage::put(ns, &alloc::format!("{}/", key), &[]) {
+                Ok(()) => {
+                    touch(ns, key, None);
+                    Outcome::Ok(0)
+                }
+                Err(_) => Outcome::Err(EROFS),
+            }
+        }
+        Later::Rmdir { key } => {
+            if key.is_empty() {
+                return Outcome::Err(-16); // EBUSY: the private folder itself
+            }
+            if storage::get(ns, key).is_some() {
+                return Outcome::Err(ENOTDIR);
+            }
+            let marker = alloc::format!("{}/", key);
+            let keys = storage::list(ns);
+            if keys
+                .iter()
+                .any(|(k, _)| k.starts_with(&marker) && k.len() > marker.len())
+            {
+                return Outcome::Err(-39); // ENOTEMPTY
+            }
+            match storage::delete(ns, &marker) {
+                Ok(true) => {
+                    forget_time(ns, key);
+                    Outcome::Ok(0)
+                }
+                Ok(false) => Outcome::Err(ENOENT),
+                Err(_) => Outcome::Err(EROFS),
+            }
+        }
+        Later::Link { from, to } => {
+            let Some(v) = storage::get(ns, from) else {
+                return Outcome::Err(if is_folder(ns, from) { EPERM_ } else { ENOENT });
+            };
+            if storage::get(ns, to).is_some() || is_folder(ns, to) {
+                return Outcome::Err(EEXIST);
+            }
+            if storage::put(ns, to, &v).is_err() {
+                return Outcome::Err(EROFS);
+            }
+            touch(ns, to, Some(mtime_of(ns, from)));
+            Outcome::Ok(0)
+        }
+        Later::FlushDup {
+            key,
+            data,
+            old,
+            new,
+            cloexec,
+        } => match storage::put(ns, key, data) {
+            Ok(()) => {
+                touch(ns, key, None);
+                Outcome::Dup {
+                    old: *old,
+                    new: *new,
+                    cloexec: *cloexec,
+                }
+            }
+            Err(_) => Outcome::Err(-28),
+        },
+        Later::Touch { key, t } => {
+            if key.is_empty() || storage::get(ns, key).is_some() || is_folder(ns, key) {
+                touch(ns, key, Some(*t));
+                Outcome::Ok(0)
+            } else {
+                Outcome::Err(ENOENT)
+            }
         }
         Later::Stat { key, buf, statx } => {
             if key.is_empty() {
-                return Outcome::Stat { st: stat_buf(Some(Kind::Directory), 4096, 1), buf: *buf, statx: *statx };
+                return Outcome::Stat {
+                    st: stat_buf(Some(Kind::Directory), 4096, 1),
+                    buf: *buf,
+                    statx: *statx,
+                };
             }
             if let Some(v) = storage::get(ns, key) {
-                return Outcome::Stat { st: stat_buf(Some(Kind::Home), v.len() as u64, hash_key(key)), buf: *buf, statx: *statx };
+                let st = with_mtime(
+                    stat_buf(Some(Kind::Home), v.len() as u64, hash_key(key)),
+                    mtime_of(ns, key),
+                );
+                return Outcome::Stat {
+                    st,
+                    buf: *buf,
+                    statx: *statx,
+                };
             }
-            let pre = alloc::format!("{}/", key);
-            if storage::list(ns).iter().any(|(k, _)| k.starts_with(&pre)) {
-                return Outcome::Stat { st: stat_buf(Some(Kind::Directory), 4096, hash_key(key)), buf: *buf, statx: *statx };
+            if is_folder(ns, key) {
+                let st = with_mtime(
+                    stat_buf(Some(Kind::Directory), 4096, hash_key(key)),
+                    mtime_of(ns, key),
+                );
+                return Outcome::Stat {
+                    st,
+                    buf: *buf,
+                    statx: *statx,
+                };
             }
             Outcome::Err(ENOENT)
         }
         Later::List { prefix } => {
-            let pre = if prefix.is_empty() { String::new() } else { alloc::format!("{}/", prefix) };
+            let pre = if prefix.is_empty() {
+                String::new()
+            } else {
+                alloc::format!("{}/", prefix)
+            };
             let keys = storage::list(ns);
             if !prefix.is_empty() && keys.iter().any(|(k, _)| k == prefix) {
                 return Outcome::Err(ENOTDIR);
             }
-            let mut names: Vec<(String, bool)> = alloc::vec![(String::from("."), true), (String::from(".."), true)];
+            let mut names: Vec<(String, bool)> =
+                alloc::vec![(String::from("."), true), (String::from(".."), true)];
             for (k, _) in &keys {
                 if let Some(rest) = k.strip_prefix(&pre) {
                     let (first, is_dir) = match rest.split_once('/') {
@@ -2256,23 +3414,73 @@ pub fn run_later(ns: &str, l: &Later) -> Outcome {
 }
 
 pub enum Outcome {
-    Generated { data: Vec<u8> },
-    RepoDone { fd: u64, text: Vec<u8>, buf: u64, n: usize },
-    EpollReady { fresh: Vec<(usize, net::Conn, (bool, bool, i16))>, epfd: u64, out: u64, max: usize, timeout_us: Option<u64> },
-    Connected { fd: u64, conn: Option<net::Conn>, result: i64 },
-    Received { data: Vec<u8>, buf: u64 },
-    Polled { revents: Vec<(usize, i16)>, ptr: u64 },
+    Generated {
+        data: Vec<u8>,
+    },
+    RepoDone {
+        fd: u64,
+        text: Vec<u8>,
+        buf: u64,
+        n: usize,
+    },
+    EpollReady {
+        fresh: Vec<(usize, net::Conn, (bool, bool, i16))>,
+        epfd: u64,
+        out: u64,
+        max: usize,
+        timeout_us: Option<u64>,
+    },
+    Connected {
+        fd: u64,
+        conn: Option<net::Conn>,
+        result: i64,
+    },
+    Received {
+        data: Vec<u8>,
+        buf: u64,
+    },
+    Polled {
+        revents: Vec<(usize, i16)>,
+        ptr: u64,
+    },
     Ok(i64),
     Err(i64),
-    Opened { key: String, buf: Vec<u8>, flags: u64 },
-    Stat { st: [u8; 144], buf: u64, statx: bool },
-    Listed { names: Vec<(String, bool)> },
+    Opened {
+        key: String,
+        buf: Vec<u8>,
+        flags: u64,
+    },
+    Stat {
+        st: [u8; 144],
+        buf: u64,
+        statx: bool,
+    },
+    Listed {
+        names: Vec<(String, bool)>,
+    },
+    /// dup2 onto a changed private-folder file: it was saved; now place the copy.
+    Dup {
+        old: u64,
+        new: u64,
+        cloexec: bool,
+    },
 }
 
 /// Apply a finished store operation to the process (relocked). Returns the call's result.
 pub fn apply(p: &mut Proc, space: Space, o: Outcome) -> i64 {
     let v = apply_inner(p, space, o);
     if let Some(l) = p.linux.as_mut() {
+        // The diagnostic log shows the call's real result, not "finished later".
+        let tid = l.tid;
+        if let Some(e) = l
+            .first
+            .iter_mut()
+            .rev()
+            .take(64)
+            .find(|e| e.1 == LATER && e.3 == tid)
+        {
+            e.1 = v;
+        }
         if let Some(path) = l.pending_path.take() {
             if v >= 0 {
                 set_fd_path(l, v, path);
@@ -2295,7 +3503,13 @@ fn set_fd_path(l: &mut Linux, fd: i64, path: String) {
 /// What /proc/self/fd/N names: the path it was opened by, or what Linux shows for the rest.
 fn fd_link(l: &Linux, fd: u64) -> Option<String> {
     if fd as usize >= DIR_BASE {
-        return l.dirs.get(fd as usize - DIR_BASE)?.as_ref().map(|d| if d.path.is_empty() { String::from("/") } else { d.path.clone() });
+        return l.dirs.get(fd as usize - DIR_BASE)?.as_ref().map(|d| {
+            if d.path.is_empty() {
+                String::from("/")
+            } else {
+                d.path.clone()
+            }
+        });
     }
     let f = l.files.get(fd as usize)?.as_ref()?;
     if !f.path.is_empty() {
@@ -2306,8 +3520,9 @@ fn fd_link(l: &Linux, fd: u64) -> Option<String> {
         Kind::Null => String::from("/dev/null"),
         Kind::Random => String::from("/dev/urandom"),
         Kind::PipeR(i) | Kind::PipeW(i) => alloc::format!("pipe:[{}]", 4000 + i),
+        Kind::Pair(r, _) => alloc::format!("socket:[{}]", 6000 + r),
         Kind::Tmp => alloc::format!("/tmp/{}", f.tkey),
-        Kind::Home => alloc::format!("/home/{}", f.home.as_ref().map_or("", |h| h.key.as_str())),
+        Kind::Home => alloc::format!("/home/{}", f.home_key().unwrap_or_default()),
         _ if f.sock.is_some() => alloc::format!("socket:[{}]", 5000 + fd),
         _ => alloc::format!("anon_inode:[{}]", fd),
     })
@@ -2317,26 +3532,47 @@ fn apply_inner(p: &mut Proc, space: Space, o: Outcome) -> i64 {
     match o {
         Outcome::Generated { data } => {
             let l = p.linux.as_mut().unwrap();
-            match add_file(l, File { home: Some(Home { key: String::new(), buf: data, dirty: false, writable: false, append: false }), ..File::plain(&[], Kind::Home) }) {
+            match add_file(
+                l,
+                File {
+                    home: home_ref(Home {
+                        key: String::new(),
+                        buf: data,
+                        dirty: false,
+                        writable: false,
+                        append: false,
+                        pos: 0,
+                    }),
+                    ..File::plain(&[], Kind::Home)
+                },
+            ) {
                 Ok(fd) => fd,
                 Err(e) => e,
             }
         }
         Outcome::RepoDone { fd, text, buf, n } => {
             let l = p.linux.as_mut().unwrap();
-            let Some(Some(f)) = l.files.get_mut(fd as usize) else { return EBADF };
+            let Some(Some(f)) = l.files.get_mut(fd as usize) else {
+                return EBADF;
+            };
             let k = n.min(text.len());
             f.count = 1; // answered: later reads continue through the answer
             f.pos = k;
-            if let Some(h) = f.home.as_mut() {
-                h.buf = text.clone();
+            if let Some(h) = f.home.as_ref() {
+                h.lock().buf = text.clone();
             }
             match copy_to_user(space, buf, &text[..k]) {
                 Ok(()) => k as i64,
                 Err(e) => e,
             }
         }
-        Outcome::EpollReady { fresh, epfd, out, max, timeout_us } => {
+        Outcome::EpollReady {
+            fresh,
+            epfd,
+            out,
+            max,
+            timeout_us,
+        } => {
             let l = p.linux.as_mut().unwrap();
             store_readiness(l, &fresh);
             let ep = match epoll_index(l, epfd) {
@@ -2384,8 +3620,25 @@ fn apply_inner(p: &mut Proc, space: Space, o: Outcome) -> i64 {
             n
         }
         Outcome::Ok(v) => v,
+        Outcome::Dup { old, new, cloexec } => {
+            let l = p.linux.as_mut().unwrap();
+            match dup_file(l, old) {
+                Ok(mut f) => {
+                    f.cloexec = cloexec;
+                    if file_of(l, new).is_some() && close_simple(l, new).is_err() {
+                        return -16;
+                    }
+                    place_file(l, new as usize, f).unwrap_or_else(|e| e)
+                }
+                Err(e) => e,
+            }
+        }
         Outcome::Err(e) => e,
-        Outcome::Stat { st, buf, statx } => match if statx { copy_to_user(space, buf, &statx_of(&st)) } else { copy_to_user(space, buf, &st) } {
+        Outcome::Stat { st, buf, statx } => match if statx {
+            copy_to_user(space, buf, &statx_of(&st))
+        } else {
+            copy_to_user(space, buf, &st)
+        } {
             Ok(()) => 0,
             Err(e) => e,
         },
@@ -2396,7 +3649,14 @@ fn apply_inner(p: &mut Proc, space: Space, o: Outcome) -> i64 {
                 data: &[],
                 pos,
                 kind: Kind::Home,
-                home: Some(Home { key, buf, dirty: false, writable: flags & 3 != 0, append: flags & 0x400 != 0 }),
+                home: home_ref(Home {
+                    key,
+                    buf,
+                    dirty: false,
+                    writable: flags & 3 != 0,
+                    append: flags & 0x400 != 0,
+                    pos,
+                }),
                 sock: None,
                 tkey: String::new(),
                 count: 0,
@@ -2404,6 +3664,7 @@ fn apply_inner(p: &mut Proc, space: Space, o: Outcome) -> i64 {
                 semaphore: false,
                 cloexec: flags & 0x80000 != 0,
                 path: String::new(),
+                gen: 0,
             };
             if let Some(i) = l.files.iter().position(|x| x.is_none()) {
                 l.files[i] = Some(f);
@@ -2417,12 +3678,16 @@ fn apply_inner(p: &mut Proc, space: Space, o: Outcome) -> i64 {
         }
         Outcome::Listed { names } => {
             let l = p.linux.as_mut().unwrap();
-            let d = Dir { names, next: 0, path: String::new() };
+            let d = Dir {
+                names,
+                next: 0,
+                path: String::new(),
+            };
             if let Some(i) = l.dirs.iter().position(|x| x.is_none()) {
                 l.dirs[i] = Some(d);
                 return i as i64 + DIR_BASE as i64;
             }
-            if l.dirs.len() >= 16 {
+            if l.dirs.len() >= MAX_DIR_HANDLES {
                 return EMFILE;
             }
             l.dirs.push(Some(d));
@@ -2510,8 +3775,13 @@ fn tmp_open(l: &mut Linux, path: &str, flags: u64) -> Result<i64, i64> {
         if flags & 3 != 0 {
             return Err(EISDIR);
         }
-        let pre = if path == "/tmp" { String::from("/tmp/") } else { alloc::format!("{}/", path) };
-        let mut names: Vec<(String, bool)> = alloc::vec![(String::from("."), true), (String::from(".."), true)];
+        let pre = if path == "/tmp" {
+            String::from("/tmp/")
+        } else {
+            alloc::format!("{}/", path)
+        };
+        let mut names: Vec<(String, bool)> =
+            alloc::vec![(String::from("."), true), (String::from(".."), true)];
         for (k, v) in l.tmp.iter() {
             if let Some(rest) = k.strip_prefix(&pre) {
                 if !rest.contains('/') {
@@ -2519,19 +3789,28 @@ fn tmp_open(l: &mut Linux, path: &str, flags: u64) -> Result<i64, i64> {
                 }
             }
         }
-        let d = Dir { names, next: 0, path: String::new() };
+        let d = Dir {
+            names,
+            next: 0,
+            path: String::new(),
+        };
         if let Some(i) = l.dirs.iter().position(|x| x.is_none()) {
             l.dirs[i] = Some(d);
             return Ok(i as i64 + DIR_BASE as i64);
         }
-        if l.dirs.len() >= 16 {
+        if l.dirs.len() >= MAX_DIR_HANDLES {
             return Err(EMFILE);
         }
         l.dirs.push(Some(d));
         return Ok(l.dirs.len() as i64 + DIR_BASE as i64 - 1);
     }
     if flags & 0x10000 != 0 {
-        return Err(ENOTDIR);
+        // O_DIRECTORY: a file is "not a directory"; nothing at all is "no such file".
+        return Err(if l.tmp.contains_key(path) {
+            ENOTDIR
+        } else {
+            ENOENT
+        });
     }
     match l.tmp.get_mut(path) {
         Some(Some(data)) => {
@@ -2556,7 +3835,12 @@ fn tmp_open(l: &mut Linux, path: &str, flags: u64) -> Result<i64, i64> {
             l.tmp.insert(String::from(path), Some(Vec::new()));
         }
     }
-    let f = File { tkey: String::from(path), count: (flags & 3 != 0) as u64 | if flags & 0x400 != 0 { 2 } else { 0 }, cloexec: flags & 0x80000 != 0, ..File::plain(&[], Kind::Tmp) };
+    let f = File {
+        tkey: String::from(path),
+        count: (flags & 3 != 0) as u64 | if flags & 0x400 != 0 { 2 } else { 0 },
+        cloexec: flags & 0x80000 != 0,
+        ..File::plain(&[], Kind::Tmp)
+    };
     add_file(l, f)
 }
 
@@ -2591,7 +3875,28 @@ fn path_at(p: &Proc, space: Space, ptr: u64) -> Result<String, i64> {
     if raw.is_empty() {
         return Err(ENOENT);
     }
-    Ok(normalize(p.linux.as_ref().map_or("/home", |l| l.cwd.as_str()), &raw))
+    // "/proc/self/fd/N/rest": a path inside the folder descriptor N names (Bun makes nested
+    // folders this way).
+    if let Some(after) = raw
+        .strip_prefix("/proc/self/fd/")
+        .or_else(|| raw.strip_prefix("/proc/thread-self/fd/"))
+    {
+        if let Some((n, rest)) = after.split_once('/') {
+            let base = n
+                .parse::<u64>()
+                .ok()
+                .and_then(|fd| p.linux.as_ref().and_then(|l| fd_link(l, fd)))
+                .ok_or(ENOENT)?;
+            if !base.starts_with('/') {
+                return Err(ENOTDIR);
+            }
+            return Ok(normalize("/", &alloc::format!("{}/{}", base, rest)));
+        }
+    }
+    Ok(normalize(
+        p.linux.as_ref().map_or("/home", |l| l.cwd.as_str()),
+        &raw,
+    ))
 }
 
 /// A path in the app's private folder: `/home/...`, or relative (the working directory is
@@ -2631,7 +3936,13 @@ fn repo_read(repo: &str, what: &str) -> Result<Vec<u8>, i64> {
         let mut t = String::new();
         for e in log {
             let first = e.message.lines().next().unwrap_or("");
-            t.push_str(&alloc::format!("{} {} {} files: {}\n", crate::repo::hex(&e.id), e.time, e.files, first));
+            t.push_str(&alloc::format!(
+                "{} {} {} files: {}\n",
+                crate::repo::hex(&e.id),
+                e.time,
+                e.files,
+                first
+            ));
         }
         return Ok(t.into_bytes());
     }
@@ -2644,9 +3955,17 @@ fn repo_read(repo: &str, what: &str) -> Result<Vec<u8>, i64> {
 
 /// A push request: "branch <name>\nfrom <folder in /home, or .>\n\n<message>". Records that
 /// folder of the app's own home as a new commit on the branch.
-fn repo_push(home_ns: &str, repo: &str, prefix: &str, _author: &str, request: &[u8]) -> Result<String, String> {
+fn repo_push(
+    home_ns: &str,
+    repo: &str,
+    prefix: &str,
+    _author: &str,
+    request: &[u8],
+) -> Result<String, String> {
     let text = core::str::from_utf8(request).map_err(|_| String::from("the request isn't text"))?;
-    let (head, message) = text.split_once("\n\n").ok_or_else(|| String::from("the request needs a blank line before the message"))?;
+    let (head, message) = text
+        .split_once("\n\n")
+        .ok_or_else(|| String::from("the request needs a blank line before the message"))?;
     let mut branch = None;
     let mut from = None;
     for line in head.lines() {
@@ -2661,7 +3980,10 @@ fn repo_push(home_ns: &str, repo: &str, prefix: &str, _author: &str, request: &[
         return Err(String::from("bad branch name"));
     }
     if !branch.starts_with(prefix) {
-        return Err(alloc::format!("this app may only push to branches starting '{}'", prefix));
+        return Err(alloc::format!(
+            "this app may only push to branches starting '{}'",
+            prefix
+        ));
     }
     let from = from.unwrap_or(".");
     let pre = if from == "." || from.is_empty() {
@@ -2674,6 +3996,9 @@ fn repo_push(home_ns: &str, repo: &str, prefix: &str, _author: &str, request: &[
     };
     let mut files = Vec::new();
     for (k, _) in crate::storage::list(home_ns) {
+        if k.ends_with('/') {
+            continue; // an empty folder's marker: git keeps files, not folders
+        }
         if let Some(rel) = k.strip_prefix(pre.as_str()) {
             if let Some(v) = crate::storage::get(home_ns, &k) {
                 files.push((String::from(rel), v));
@@ -2693,7 +4018,9 @@ fn repo_push(home_ns: &str, repo: &str, prefix: &str, _author: &str, request: &[
 fn repo_path(p: &Proc, space: Space, ptr: u64) -> Result<Option<String>, i64> {
     let has = p.linux.as_ref().is_some_and(|l| l.repo.is_some());
     let path = path_at(p, space, ptr)?;
-    let Some(rest) = path.strip_prefix("/repo/") else { return Ok(None) };
+    let Some(rest) = path.strip_prefix("/repo/") else {
+        return Ok(None);
+    };
     if !has {
         return Err(ENOENT);
     }
@@ -2704,7 +4031,9 @@ fn repo_path(p: &Proc, space: Space, ptr: u64) -> Result<Option<String>, i64> {
 }
 
 fn hash_key(k: &str) -> u64 {
-    k.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    k.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    })
 }
 
 fn open_path(p: &Proc, space: Space, path_ptr: u64) -> Result<File, i64> {
@@ -2714,9 +4043,31 @@ fn open_path(p: &Proc, space: Space, path_ptr: u64) -> Result<File, i64> {
         "/dev/null" => return Ok(File::plain(&[], Kind::Null)),
         "/dev/urandom" | "/dev/random" => return Ok(File::plain(&[], Kind::Random)),
         "/proc/self/maps" | "/proc/thread-self/maps" => return Ok(File::generated(proc_maps(p))),
+        // What runtimes read about themselves and the machine, from NOVA's own figures.
+        "/proc/self/statm" | "/proc/thread-self/statm" => {
+            return Ok(File::generated(proc_statm(p)))
+        }
+        "/proc/self/stat" | "/proc/thread-self/stat" => {
+            return Ok(File::generated(proc_stat_self(p)))
+        }
+        "/proc/meminfo" => return Ok(File::generated(proc_meminfo())),
+        "/proc/version" => {
+            return Ok(File::generated(String::from(
+                "Linux version 6.8.0-nova (nova@nova) (NOVA's Linux personality) #1 SMP\n",
+            )))
+        }
+        "/sys/devices/system/cpu/online"
+        | "/sys/devices/system/cpu/possible"
+        | "/sys/devices/system/cpu/present" => return Ok(File::generated(String::from("0\n"))),
+        "/proc/stat" => return Ok(File::generated(proc_stat())),
+        "/proc/cpuinfo" => return Ok(File::generated(proc_cpuinfo())),
         "/dev/tty" => {
             // The family's terminal, if it runs in one (ENXIO otherwise, as on Linux).
-            return if p.linux.as_ref().is_some_and(|l| l.tty.is_some()) { Ok(File::plain(&[], Kind::Tty)) } else { Err(-6) };
+            return if p.linux.as_ref().is_some_and(|l| l.tty.is_some()) {
+                Ok(File::plain(&[], Kind::Tty))
+            } else {
+                Err(-6)
+            };
         }
         _ => {}
     }
@@ -2724,7 +4075,11 @@ fn open_path(p: &Proc, space: Space, path_ptr: u64) -> Result<File, i64> {
         match path {
             "/etc/hosts" => return Ok(File::generated(etc_hosts(l))),
             "/etc/nsswitch.conf" => return Ok(File::generated(String::from("hosts: files\n"))),
-            "/etc/resolv.conf" => return Ok(File::generated(String::from("# no name server: allowed hosts are in /etc/hosts\n"))),
+            "/etc/resolv.conf" => {
+                return Ok(File::generated(String::from(
+                    "# no name server: allowed hosts are in /etc/hosts\n",
+                )))
+            }
             _ => {}
         }
     }
@@ -2741,16 +4096,42 @@ fn open_path(p: &Proc, space: Space, path_ptr: u64) -> Result<File, i64> {
     if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
         return Err(ENOENT);
     }
-    let data = cells::read(&alloc::format!("{}/{}", p.name, rel)).ok_or(ENOENT)?;
+    let data = if rel == "app.elf" {
+        super::program_elf(&p.name)
+    } else {
+        cells::read(&alloc::format!("{}/{}", p.name, rel))
+    }
+    .ok_or(ENOENT)?;
     Ok(File::plain(data, Kind::Regular))
 }
 
 /// The folders a Linux program can see (read-only): `stat` says they are folders.
-const KNOWN_DIRS: [&str; 16] = ["/", "/cell", "/lib", "/lib64", "/usr", "/usr/lib", "/usr/lib64", "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/etc", "/etc/ssl", "/etc/ssl/certs", "/dev", "/usr/lib/ssl", "/bin", "/usr/bin"];
+const KNOWN_DIRS: [&str; 16] = [
+    "/",
+    "/cell",
+    "/lib",
+    "/lib64",
+    "/usr",
+    "/usr/lib",
+    "/usr/lib64",
+    "/lib/x86_64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+    "/etc",
+    "/etc/ssl",
+    "/etc/ssl/certs",
+    "/dev",
+    "/usr/lib/ssl",
+    "/bin",
+    "/usr/bin",
+];
 
 /// What a read-only system folder lists: (name, is a folder). None: not one NOVA lists.
 fn system_listing(p: &Proc, path: &str) -> Option<Vec<(String, bool)>> {
-    let dirs = |v: &[&str]| v.iter().map(|n| (String::from(*n), true)).collect::<Vec<_>>();
+    let dirs = |v: &[&str]| {
+        v.iter()
+            .map(|n| (String::from(*n), true))
+            .collect::<Vec<_>>()
+    };
     let mut names: Vec<(String, bool)> = match path {
         "/" => dirs(&["bin", "cell", "dev", "etc", "home", "lib", "tmp", "usr"]),
         "/usr" => dirs(&["bin", "lib"]),
@@ -2770,19 +4151,38 @@ fn system_listing(p: &Proc, path: &str) -> Option<Vec<(String, bool)>> {
         }
         "/bin" | "/usr/bin" => {
             // The runtime's tools: BusyBox's commands.
-            let list = cells::read(&alloc::format!("{}/bin/applets", RUNTIME_CELL)).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
-            list.lines().filter(|l| !l.is_empty() && !l.contains('/')).map(|l| (String::from(l), false)).collect()
+            let list = cells::read(&alloc::format!("{}/bin/applets", RUNTIME_CELL))
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .unwrap_or("");
+            list.lines()
+                .filter(|l| !l.is_empty() && !l.contains('/'))
+                .map(|l| (String::from(l), false))
+                .collect()
         }
         "/dev" => {
-            let mut v = alloc::vec![(String::from("null"), false), (String::from("random"), false), (String::from("urandom"), false)];
+            let mut v = alloc::vec![
+                (String::from("null"), false),
+                (String::from("random"), false),
+                (String::from("urandom"), false)
+            ];
             if p.linux.as_ref().is_some_and(|l| l.tty.is_some()) {
                 v.push((String::from("tty"), false));
             }
             v
         }
-        "/lib" | "/lib64" | "/usr/lib" | "/usr/lib64" | "/lib/x86_64-linux-gnu" | "/usr/lib/x86_64-linux-gnu" => cells::entries(RUNTIME_CELL)
+        "/lib"
+        | "/lib64"
+        | "/usr/lib"
+        | "/usr/lib64"
+        | "/lib/x86_64-linux-gnu"
+        | "/usr/lib/x86_64-linux-gnu" => cells::entries(RUNTIME_CELL)
             .into_iter()
-            .filter(|e| !e.contains('/') && *e != "manifest.toml" && !e.starts_with("COPYRIGHT") && !e.ends_with(".crt"))
+            .filter(|e| {
+                !e.contains('/')
+                    && *e != "manifest.toml"
+                    && !e.starts_with("COPYRIGHT")
+                    && !e.ends_with(".crt")
+            })
             .map(|e| (String::from(e), false))
             .collect(),
         _ => return None,
@@ -2795,12 +4195,16 @@ fn system_listing(p: &Proc, path: &str) -> Option<Vec<(String, bool)>> {
 
 /// A folder handle (fds from DIR_BASE) for a listing.
 fn add_dir(l: &mut Linux, names: Vec<(String, bool)>) -> Result<i64, i64> {
-    let d = Dir { names, next: 0, path: String::new() };
+    let d = Dir {
+        names,
+        next: 0,
+        path: String::new(),
+    };
     if let Some(i) = l.dirs.iter().position(|x| x.is_none()) {
         l.dirs[i] = Some(d);
         return Ok(i as i64 + DIR_BASE as i64);
     }
-    if l.dirs.len() >= 16 {
+    if l.dirs.len() >= MAX_DIR_HANDLES {
         return Err(EMFILE);
     }
     l.dirs.push(Some(d));
@@ -2826,22 +4230,39 @@ fn stat_path(p: &Proc, space: Space, ptr: u64) -> Result<[u8; 144], i64> {
         return Ok(st);
     }
     let file = open_path(p, space, ptr)?;
-    Ok(stat_buf(Some(file.kind), file.bytes().len() as u64, file.data.as_ptr() as u64 ^ file.home.as_ref().map_or(0, |h| hash_key(&h.key))))
+    Ok(stat_buf(
+        Some(file.kind),
+        file.size() as u64,
+        file.data.as_ptr() as u64 ^ file.home_key().map_or(0, |k| hash_key(&k)),
+    ))
 }
 
 fn fd_stat(l: &Linux, fd: u64) -> Result<[u8; 144], i64> {
     if fd >= DIR_BASE as u64 {
-        return l.dirs.get(fd as usize - DIR_BASE).and_then(|x| x.as_ref()).map(|_| stat_buf(Some(Kind::Directory), 4096, 1)).ok_or(EBADF);
+        return l
+            .dirs
+            .get(fd as usize - DIR_BASE)
+            .and_then(|x| x.as_ref())
+            .map(|_| stat_buf(Some(Kind::Directory), 4096, 1))
+            .ok_or(EBADF);
     }
     let file = file_of(l, fd).ok_or(EBADF)?;
     if matches!(file.kind, Kind::Stdin | Kind::Stdout) {
         return Ok(stat_buf(None, 0, 0));
     }
     if file.kind == Kind::Tmp {
-        let size = l.tmp.get(&file.tkey).and_then(|d| d.as_ref()).map_or(0, |d| d.len());
+        let size = l
+            .tmp
+            .get(&file.tkey)
+            .and_then(|d| d.as_ref())
+            .map_or(0, |d| d.len());
         return Ok(stat_buf(Some(Kind::Tmp), size as u64, hash_key(&file.tkey)));
     }
-    Ok(stat_buf(Some(file.kind), file.bytes().len() as u64, file.data.as_ptr() as u64 ^ file.home.as_ref().map_or(0, |h| hash_key(&h.key)) ^ fd))
+    Ok(stat_buf(
+        Some(file.kind),
+        file.size() as u64,
+        file.data.as_ptr() as u64 ^ file.home_key().map_or(0, |k| hash_key(&k)) ^ fd,
+    ))
 }
 
 /// The same facts in `statx` layout (256 bytes).
@@ -2856,7 +4277,107 @@ fn statx_of(st: &[u8; 144]) -> [u8; 256] {
     x[32..40].copy_from_slice(&st[8..16]); // ino
     x[40..48].copy_from_slice(&st[48..56]); // size
     x[48..56].copy_from_slice(&st[64..72]); // blocks
+                                            // atime, btime, ctime, mtime: {i64 sec, u32 nsec, pad}
+    for (off, src) in [(64, 72), (80, 104), (96, 104), (112, 88)] {
+        x[off..off + 8].copy_from_slice(&st[src..src + 8]);
+        x[off + 8..off + 12].copy_from_slice(&st[src + 8..src + 12]);
+    }
     x
+}
+
+/// Modification times of private-folder entries, kept while NOVA runs: (namespace, key) →
+/// nanoseconds since 1970. The store keeps no times, so after a restart an entry shows the
+/// boot time until it changes (KNOWN_LIMITATIONS).
+static MTIMES: crate::sync::SpinLock<alloc::collections::BTreeMap<(String, String), i64>> =
+    crate::sync::SpinLock::new(alloc::collections::BTreeMap::new());
+const MAX_MTIMES: usize = 4096;
+
+fn now_ns() -> i64 {
+    let boot = crate::facts().boot_unix_time.max(0);
+    boot.saturating_mul(1_000_000_000)
+        .saturating_add((time::now_us() as i64).saturating_mul(1000))
+}
+
+fn touch(ns: &str, key: &str, t: Option<i64>) {
+    let mut m = MTIMES.lock();
+    let k = (String::from(ns), String::from(key));
+    if m.len() >= MAX_MTIMES && !m.contains_key(&k) {
+        return; // bounded: such entries show the boot time
+    }
+    m.insert(k, t.unwrap_or_else(now_ns));
+}
+
+fn forget_time(ns: &str, key: &str) {
+    MTIMES.lock().remove(&(String::from(ns), String::from(key)));
+}
+
+fn mtime_of(ns: &str, key: &str) -> i64 {
+    MTIMES
+        .lock()
+        .get(&(String::from(ns), String::from(key)))
+        .copied()
+        .unwrap_or_else(|| {
+            crate::facts()
+                .boot_unix_time
+                .max(0)
+                .saturating_mul(1_000_000_000)
+        })
+}
+
+/// A folder of the private folder: one with a marker record or with anything in it.
+fn is_folder(ns: &str, key: &str) -> bool {
+    use crate::storage;
+    if key.is_empty() {
+        return true;
+    }
+    let pre = alloc::format!("{}/", key);
+    storage::list(ns).iter().any(|(k, _)| k.starts_with(&pre))
+}
+
+/// rename() of a folder: every record under it moves.
+fn rename_folder(ns: &str, from: &str, to: &str) -> Outcome {
+    use crate::storage;
+    if from.is_empty() || to.is_empty() || !is_folder(ns, from) {
+        return Outcome::Err(ENOENT);
+    }
+    if to.starts_with(&alloc::format!("{}/", from)) {
+        return Outcome::Err(EINVAL_);
+    }
+    if storage::get(ns, to).is_some() {
+        return Outcome::Err(ENOTDIR);
+    }
+    let (pf, pt) = (alloc::format!("{}/", from), alloc::format!("{}/", to));
+    let keys = storage::list(ns);
+    if keys
+        .iter()
+        .any(|(k, _)| k.starts_with(&pt) && k.len() > pt.len())
+    {
+        return Outcome::Err(-39); // ENOTEMPTY
+    }
+    for (k, _) in keys.iter().filter(|(k, _)| k.starts_with(&pf)) {
+        let Some(v) = storage::get(ns, k) else {
+            continue;
+        };
+        let nk = alloc::format!("{}{}", pt, &k[pf.len()..]);
+        if storage::put(ns, &nk, &v).is_err() {
+            return Outcome::Err(EROFS);
+        }
+        let _ = storage::delete(ns, k);
+    }
+    let t = mtime_of(ns, from);
+    touch(ns, to, Some(t));
+    forget_time(ns, from);
+    Outcome::Ok(0)
+}
+
+/// Put a modification time (ns since 1970) into a stat buffer; access and change times match.
+fn with_mtime(mut st: [u8; 144], t: i64) -> [u8; 144] {
+    let (sec, nsec) = (t.div_euclid(1_000_000_000), t.rem_euclid(1_000_000_000));
+    for off in [72, 88, 104] {
+        st[off..off + 8].copy_from_slice(&sec.to_le_bytes());
+        st[off + 8..off + 16].copy_from_slice(&nsec.to_le_bytes());
+    }
+    st
 }
 
 fn stat_buf(kind: Option<Kind>, size: u64, id: u64) -> [u8; 144] {
@@ -2870,7 +4391,7 @@ fn stat_buf(kind: Option<Kind>, size: u64, id: u64) -> [u8; 144] {
         Some(Kind::Directory) => 0o40755,
         Some(Kind::Tmp) => 0o100644,
         Some(Kind::PipeR(_)) | Some(Kind::PipeW(_)) => 0o10600,
-        Some(Kind::Socket) => 0o140777,
+        Some(Kind::Socket) | Some(Kind::Pair(..)) => 0o140777,
         Some(Kind::Event) | Some(Kind::Epoll(_)) => 0o600,
         _ => 0o20620, // a character device (the terminal, /dev/null)
     };
@@ -2881,7 +4402,13 @@ fn stat_buf(kind: Option<Kind>, size: u64, id: u64) -> [u8; 144] {
     s[48..56].copy_from_slice(&size.to_le_bytes()); // st_size
     s[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
     s[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes()); // st_blocks
-    s
+    with_mtime(
+        s,
+        crate::facts()
+            .boot_unix_time
+            .max(0)
+            .saturating_mul(1_000_000_000),
+    )
 }
 
 /// Addresses a program may map, protect and unmap: its image, libraries and heap, below
@@ -2902,6 +4429,43 @@ struct Lazy {
     root: u64,
     regions: Vec<(u64, u64, u64)>,
     committed: u64,
+    /// Pages whose contents came from a file (the program, its loader, libraries and other
+    /// private file mappings). MADV_DONTNEED gives such a page back its file contents on
+    /// Linux, never zeros, so NOVA leaves them as they are.
+    files: Vec<(u64, u64)>,
+}
+const MAX_FILE_RANGES: usize = 4096;
+
+/// [s, e) holds a file's contents (see `Lazy::files`).
+pub fn note_file_pages(space: Space, s: u64, e: u64) {
+    if e <= s {
+        return;
+    }
+    with_lazy(space, |z| {
+        if z.files.len() < MAX_FILE_RANGES {
+            z.files
+                .push((s & !(PAGE - 1), (e + PAGE - 1) & !(PAGE - 1)));
+        }
+    })
+}
+
+fn forget_file_pages(space: Space, s: u64, e: u64) {
+    with_lazy(space, |z| {
+        let mut kept = Vec::with_capacity(z.files.len() + 1);
+        for &(a, b) in &z.files {
+            if b <= s || a >= e {
+                kept.push((a, b));
+            } else {
+                if a < s {
+                    kept.push((a, s));
+                }
+                if b > e {
+                    kept.push((e, b));
+                }
+            }
+        }
+        z.files = kept;
+    })
 }
 static LAZY: crate::sync::SpinLock<Vec<Lazy>> = crate::sync::SpinLock::new(Vec::new());
 
@@ -2910,7 +4474,12 @@ fn with_lazy<R>(space: Space, f: impl FnOnce(&mut Lazy) -> R) -> R {
     let i = match t.iter().position(|z| z.root == space.root) {
         Some(i) => i,
         None => {
-            t.push(Lazy { root: space.root, regions: Vec::new(), committed: 0 });
+            t.push(Lazy {
+                root: space.root,
+                regions: Vec::new(),
+                committed: 0,
+                files: Vec::new(),
+            });
             t.len() - 1
         }
     };
@@ -2949,7 +4518,13 @@ fn lazy_add(space: Space, s: u64, e: u64, prot: u64) -> Result<(), i64> {
 }
 
 fn lazy_overlaps(space: Space, a: u64, e: u64) -> Vec<(u64, u64)> {
-    with_lazy(space, |z| z.regions.iter().filter(|&&(s1, e1, _)| s1 < e && e1 > a).map(|&(s1, e1, _)| (s1.max(a), e1.min(e))).collect())
+    with_lazy(space, |z| {
+        z.regions
+            .iter()
+            .filter(|&&(s1, e1, _)| s1 < e && e1 > a)
+            .map(|&(s1, e1, _)| (s1.max(a), e1.min(e)))
+            .collect()
+    })
 }
 
 /// A touch of `addr` in reserved memory the program may use: map a zeroed page there (never
@@ -2957,9 +4532,17 @@ fn lazy_overlaps(space: Space, a: u64, e: u64) -> Vec<(u64, u64)> {
 pub fn fault_in(space: Space, addr: u64, write: bool) -> bool {
     let va = addr & !(PAGE - 1);
     let mut t = LAZY.lock();
-    let Some(z) = t.iter_mut().find(|z| z.root == space.root) else { return false };
-    let Some(&(_, _, prot)) = z.regions.iter().find(|&&(a, b, _)| va >= a && va < b) else { return false };
-    if prot & 3 == 0 || (write && prot & 2 == 0) || space.translate(va).is_some() || z.committed + PAGE > LINUX_QUOTA {
+    let Some(z) = t.iter_mut().find(|z| z.root == space.root) else {
+        return false;
+    };
+    let Some(&(_, _, prot)) = z.regions.iter().find(|&&(a, b, _)| va >= a && va < b) else {
+        return false;
+    };
+    if prot & 3 == 0
+        || (write && prot & 2 == 0)
+        || space.translate(va).is_some()
+        || z.committed + PAGE > LINUX_QUOTA
+    {
         return false;
     }
     let fl = USER | NO_EXECUTE | if prot & 2 != 0 { WRITABLE } else { 0 };
@@ -2984,14 +4567,21 @@ pub fn lazy_release(space: Space) -> u64 {
 /// reads it to find the main thread's stack (pthread_getattr_np); runtimes check their stack
 /// against it.
 fn proc_maps(p: &Proc) -> String {
-    let Some(l) = p.linux.as_ref() else { return String::new() };
+    let Some(l) = p.linux.as_ref() else {
+        return String::new();
+    };
     let space = p.space;
     let mut v: Vec<(u64, u64, &str, &str)> = Vec::new();
     for &(s, e) in &l.code {
         v.push((s & !(PAGE - 1), (e + PAGE - 1) & !(PAGE - 1), "r-xp", ""));
     }
     if l.brk > l.brk_start {
-        v.push((l.brk_start & !(PAGE - 1), (l.brk + PAGE - 1) & !(PAGE - 1), "rw-p", "[heap]"));
+        v.push((
+            l.brk_start & !(PAGE - 1),
+            (l.brk + PAGE - 1) & !(PAGE - 1),
+            "rw-p",
+            "[heap]",
+        ));
     }
     for (s, e, prot) in with_lazy(space, |z| z.regions.clone()) {
         let perm = match prot & 3 {
@@ -3016,16 +4606,190 @@ fn proc_maps(p: &Proc) -> String {
     v.sort();
     let mut out = String::new();
     for (s, e, perm, name) in v.iter().take(4096) {
-        out.push_str(&alloc::format!("{:012x}-{:012x} {} 00000000 00:00 0 {}\n", s, e, perm, name));
+        out.push_str(&alloc::format!(
+            "{:012x}-{:012x} {} 00000000 00:00 0 {}\n",
+            s,
+            e,
+            perm,
+            name
+        ));
     }
     out
+}
+
+/// What each thread waits for, and the latest system calls (agent `lx-state`, a porting aid).
+pub fn describe_state(p: &Proc) -> String {
+    let Some(l) = p.linux.as_ref() else {
+        return String::from("not a Linux program");
+    };
+    let now = time::now_us();
+    let mut out = String::new();
+    for t in &l.others {
+        let w = match &t.wait {
+            Wait::Ready => String::from("ready"),
+            Wait::Futex { addr, until, .. } => alloc::format!(
+                "futex {:#x}{}",
+                addr,
+                if *until == 0 {
+                    String::new()
+                } else {
+                    alloc::format!(" (timeout in {} ms)", until.saturating_sub(now) / 1000)
+                }
+            ),
+            Wait::Sleep { until } => {
+                alloc::format!("sleep ({} ms left)", until.saturating_sub(now) / 1000)
+            }
+            Wait::Restart { cond, until, nr } => alloc::format!(
+                "call {} until {:?}{}",
+                nr,
+                cond,
+                if *until == 0 {
+                    String::new()
+                } else {
+                    alloc::format!(" (timeout in {} ms)", until.saturating_sub(now) / 1000)
+                }
+            ),
+            Wait::Vfork { child } => alloc::format!("vfork child {}", child),
+            Wait::Exited => String::from("exited"),
+        };
+        out.push_str(&alloc::format!(
+            "tid {} proc {} rip {:#x}: {}\n",
+            t.tid,
+            t.proc,
+            t.ctx.rip,
+            w
+        ));
+    }
+    for (i, e) in l.epolls.iter().enumerate() {
+        let Some(e) = e else { continue };
+        let items: Vec<String> = e
+            .items
+            .iter()
+            .map(|&(fd, ev, _)| {
+                let (r, w, x) = fd_ready(l, fd);
+                let kind = file_of(l, fd)
+                    .map(|f| alloc::format!("{:?}", f.kind))
+                    .unwrap_or_else(|| String::from("?"));
+                alloc::format!(
+                    "fd {} {} wants {:#x} now r{} w{} e{:#x}",
+                    fd,
+                    kind,
+                    ev,
+                    r as u8,
+                    w as u8,
+                    x
+                )
+            })
+            .collect();
+        out.push_str(&alloc::format!("epoll set {}: {}\n", i, items.join("; ")));
+    }
+    let fails: Vec<String> = l
+        .failed
+        .iter()
+        .map(|((n, e), (k, _, _, path))| alloc::format!("{}={}×{} {}", n, e, k, path))
+        .collect();
+    out.push_str(&alloc::format!("failed calls: {}\n", fails.join("; ")));
+    let main = p.pid as u32;
+    let seq: Vec<String> = l
+        .first
+        .iter()
+        .map(|(n, r, w, t)| {
+            if *t == main || *t == 0 {
+                alloc::format!("{}({})={}", n, w, r)
+            } else {
+                alloc::format!("t{}:{}({})={}", t, n, w, r)
+            }
+        })
+        .collect();
+    out.push_str(&alloc::format!("first calls: {}\n", seq.join(" ")));
+    let recent: Vec<String> = l
+        .recent
+        .iter()
+        .rev()
+        .take(24)
+        .map(|(n, a, b, r)| alloc::format!("{}({:#x},{:#x})={}", n, a, b, r))
+        .collect();
+    out.push_str(&alloc::format!(
+        "latest calls (newest first): {}",
+        recent.join(" ")
+    ));
+    out
+}
+
+/// /proc/self/statm: sizes in pages (total, resident, shared, text, lib, data, dirty).
+fn proc_statm(p: &Proc) -> String {
+    let Some(l) = p.linux.as_ref() else {
+        return String::from("0 0 0 0 0 0 0\n");
+    };
+    let code: u64 = l.code.iter().map(|&(s, e)| e - s).sum::<u64>() / PAGE;
+    let lazy = with_lazy(p.space, |z| {
+        (
+            z.regions.iter().map(|&(s, e, _)| e - s).sum::<u64>(),
+            z.committed,
+        )
+    });
+    let data = (p.heap_used + lazy.1) / PAGE;
+    let total = code + (p.heap_used + lazy.0) / PAGE;
+    alloc::format!("{} {} {} {} 0 {} 0\n", total, code + data, code, code, data)
+}
+
+/// /proc/self/stat: Linux's 52 fields, from NOVA's own figures (times in 1/100 s).
+fn proc_stat_self(p: &Proc) -> String {
+    let Some(l) = p.linux.as_ref() else {
+        return String::new();
+    };
+    let pid = l.procs.get(l.cur).map_or(p.pid, |i| i.pid);
+    let ppid = l
+        .procs
+        .get(l.cur)
+        .and_then(|i| i.parent)
+        .map_or(1, |pk| l.procs[pk].pid);
+    let threads = 1 + l.others.iter().filter(|t| t.proc == l.cur).count();
+    let ticks = time::now_us().saturating_sub(p.started_us) / 10_000;
+    let start = p.started_us / 10_000;
+    let mut name: String = p
+        .name
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(15)
+        .collect();
+    if name.is_empty() {
+        name.push('?');
+    }
+    let statm = proc_statm(p);
+    let mut it = statm.split_whitespace();
+    let total: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let rss: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    alloc::format!(
+        "{} ({}) R {} {} {} 0 -1 4194304 0 0 0 0 {} 0 0 0 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        pid, name, ppid, pid, pid, ticks, threads, start, total * PAGE, rss
+    )
+}
+
+fn proc_meminfo() -> String {
+    let st = pmm::stats();
+    let total = st.usable_bytes.min(LINUX_QUOTA * 2) / 1024;
+    let free = st.free_bytes.min(total * 1024) / 1024;
+    alloc::format!("MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n", total, free, free)
+}
+
+/// /proc/stat: one CPU (NOVA gives a program one), its time in hundredths of a second.
+fn proc_stat() -> String {
+    let t = time::now_us() / 10_000;
+    alloc::format!("cpu  {} 0 0 0 0 0 0 0 0 0\ncpu0 {} 0 0 0 0 0 0 0 0 0\nbtime 0\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n", t, t)
+}
+
+fn proc_cpuinfo() -> String {
+    String::from("processor\t: 0\nvendor_id\t: NOVA\nmodel name\t: NOVA virtual CPU\ncpu MHz\t\t: 2000.000\nflags\t\t: fpu sse sse2 ssse3 sse4_1 sse4_2 avx avx2\n\n")
 }
 
 /// abort(): log the return addresses on the thread's stack that point into the program's
 /// code, to symbolise on the build machine (`addr2line -f -e <program>`). A porting aid.
 fn abort_backtrace(p: &Proc, space: Space, rsp: u64) {
     let Some(l) = p.linux.as_ref() else { return };
-    let Ok(st) = copy_from_user(space, rsp, 16384) else { return };
+    let Ok(st) = copy_from_user(space, rsp, 16384) else {
+        return;
+    };
     let hits: Vec<String> = st
         .chunks(8)
         .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
@@ -3048,7 +4812,16 @@ fn dont_need(p: &mut Proc, space: Space, a: u64, bytes: u64) {
         if space.translate(va).is_none() {
             continue;
         }
-        let lazy = with_lazy(space, |z| z.regions.iter().any(|&(s, e, _)| va >= s && va < e));
+        let (lazy, file) = with_lazy(space, |z| {
+            (
+                z.regions.iter().any(|&(s, e, _)| va >= s && va < e),
+                z.files.iter().any(|&(s, e)| va >= s && va < e),
+            )
+        });
+        if file {
+            // A file's page: Linux would read it in again; its contents are those already.
+            continue;
+        }
         if !lazy {
             let _ = copy_to_user(space, va, &zero);
             continue;
@@ -3068,6 +4841,7 @@ fn dont_need(p: &mut Proc, space: Space, a: u64, bytes: u64) {
 }
 
 fn unmap_range(p: &mut Proc, space: Space, a: u64, bytes: u64) {
+    forget_file_pages(space, a, a + bytes);
     for i in 0..bytes / PAGE {
         let va = a + i * PAGE;
         if let Some(frame) = space.unmap(va) {
@@ -3114,14 +4888,20 @@ fn map_anon(p: &mut Proc, space: Space, bytes: u64) -> Result<u64, i64> {
 
 fn read_fd(p: &mut Proc, space: Space, fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
     let l = p.linux.as_mut().unwrap();
-    let file = l.files.get_mut(fd as usize).and_then(|x| x.as_mut()).ok_or(EBADF)?;
+    let file = l
+        .files
+        .get_mut(fd as usize)
+        .and_then(|x| x.as_mut())
+        .ok_or(EBADF)?;
     let n = len.min(1 << 20) as usize;
     match file.kind {
         Kind::Null | Kind::Stdin => Ok(0),
         Kind::Stdout => Err(EBADF),
         Kind::Tty => {
             let nb = file.nonblock;
-            let Some(t) = l.tty.as_mut() else { return Ok(0) };
+            let Some(t) = l.tty.as_mut() else {
+                return Ok(0);
+            };
             match t.read(n) {
                 crate::tty::Read::Data(d) => {
                     copy_to_user(space, buf, &d)?;
@@ -3161,9 +4941,23 @@ fn read_fd(p: &mut Proc, space: Space, fd: u64, buf: u64, len: u64) -> Result<i6
         }
         Kind::RepoPush if file.count == 0 => {
             // The first read sends the request written so far; the answer comes back.
-            let request = file.home.as_ref().map(|h| h.buf.clone()).unwrap_or_default();
-            let Some((repo, prefix)) = l.repo.clone() else { return Err(EBADF) };
-            l.later = Some(Later::RepoPush { fd, repo, prefix, author: String::new(), request, buf, n: n.min(4096) });
+            let request = file
+                .home
+                .as_ref()
+                .map(|h| h.lock().buf.clone())
+                .unwrap_or_default();
+            let Some((repo, prefix)) = l.repo.clone() else {
+                return Err(EBADF);
+            };
+            l.later = Some(Later::RepoPush {
+                fd,
+                repo,
+                prefix,
+                author: String::new(),
+                request,
+                buf,
+                n: n.min(4096),
+            });
             Err(LATER)
         }
         Kind::Event => {
@@ -3171,38 +4965,67 @@ fn read_fd(p: &mut Proc, space: Space, fd: u64, buf: u64, len: u64) -> Result<i6
                 return Err(EINVAL_);
             }
             if file.count == 0 {
-                return if file.nonblock { Err(EAGAIN) } else { Err(block(l, Cond::Readable(fd), 0)) };
+                return if file.nonblock {
+                    Err(EAGAIN)
+                } else {
+                    Err(block(l, Cond::Readable(fd), 0))
+                };
             }
             let v = if file.semaphore { 1 } else { file.count };
             file.count -= v;
             copy_to_user(space, buf, &v.to_le_bytes())?;
             Ok(8)
         }
-        Kind::PipeR(i) => {
+        Kind::PipeR(i) | Kind::Pair(i, _) => {
             let nb = file.nonblock;
-            let Some(pp) = l.pipes.get_mut(i).and_then(|x| x.as_mut()) else { return Ok(0) };
+            let Some(pp) = l.pipes.get_mut(i).and_then(|x| x.as_mut()) else {
+                return Ok(0);
+            };
             if pp.buf.is_empty() {
                 if pp.writers == 0 {
                     return Ok(0);
                 }
-                return if nb { Err(EAGAIN) } else { Err(block(l, Cond::Readable(fd), 0)) };
+                return if nb {
+                    Err(EAGAIN)
+                } else {
+                    Err(block(l, Cond::Readable(fd), 0))
+                };
             }
             let k = n.min(pp.buf.len());
             let bytes: Vec<u8> = pp.buf.drain(..k).collect();
+            pp.gen += 1;
             copy_to_user(space, buf, &bytes)?;
             Ok(k as i64)
         }
         Kind::PipeW(_) => Err(EBADF),
         Kind::Socket => {
             let s = file.sock.as_ref().unwrap();
-            let Some(conn) = s.conn else { return Err(ENOTCONN) };
-            l.later = Some(Later::Recv { conn, max: n.min(65536), buf, nonblock: s.nonblock });
+            let Some(conn) = s.conn else {
+                return Err(ENOTCONN);
+            };
+            l.later = Some(Later::Recv {
+                conn,
+                max: n.min(65536),
+                buf,
+                nonblock: s.nonblock,
+            });
             Err(LATER)
         }
+        Kind::Home if file.home.is_some() => {
+            let mut h = file.home.as_ref().unwrap().lock();
+            let pos = h.pos;
+            let take = n.min(h.buf.len().saturating_sub(pos));
+            copy_to_user(space, buf, &h.buf[pos..pos + take])?;
+            h.pos += take;
+            file.pos = h.pos;
+            Ok(take as i64)
+        }
         Kind::Regular | Kind::Home | Kind::RepoPush => {
-            let data = file.bytes();
-            let take = n.min(data.len().saturating_sub(file.pos));
-            copy_to_user(space, buf, &data[file.pos..file.pos + take])?;
+            let pos = file.pos;
+            let take = file.with_bytes(|data| {
+                let take = n.min(data.len().saturating_sub(pos));
+                copy_to_user(space, buf, &data[pos..pos + take]).map(|_| take)
+            })?;
             file.pos += take;
             Ok(take as i64)
         }
@@ -3210,13 +5033,22 @@ fn read_fd(p: &mut Proc, space: Space, fd: u64, buf: u64, len: u64) -> Result<i6
 }
 
 fn write_fd(p: &mut Proc, fd: u64, data: &[u8]) -> Result<i64, i64> {
-    if let Some(nb) = file_of(p.linux.as_ref().unwrap(), fd).filter(|f| f.kind == Kind::Tty).map(|f| f.nonblock) {
+    if let Some(nb) = file_of(p.linux.as_ref().unwrap(), fd)
+        .filter(|f| f.kind == Kind::Tty)
+        .map(|f| f.nonblock)
+    {
         let l = p.linux.as_mut().unwrap();
-        let Some(t) = l.tty.as_mut() else { return Err(EBADF) };
+        let Some(t) = l.tty.as_mut() else {
+            return Err(EBADF);
+        };
         let k = t.write(data);
         if k == 0 && !data.is_empty() {
             // The screen is behind: wait until the window has taken some output.
-            return if nb { Err(EAGAIN) } else { Err(block(l, Cond::Writable(fd), 0)) };
+            return if nb {
+                Err(EAGAIN)
+            } else {
+                Err(block(l, Cond::Writable(fd), 0))
+            };
         }
         return Ok(k as i64);
     }
@@ -3225,7 +5057,11 @@ fn write_fd(p: &mut Proc, fd: u64, data: &[u8]) -> Result<i64, i64> {
         return Ok(data.len() as i64);
     }
     let l = p.linux.as_mut().unwrap();
-    let f = l.files.get_mut(fd as usize).and_then(|x| x.as_mut()).ok_or(EBADF)?;
+    let f = l
+        .files
+        .get_mut(fd as usize)
+        .and_then(|x| x.as_mut())
+        .ok_or(EBADF)?;
     match f.kind {
         Kind::Null => Ok(data.len() as i64),
         Kind::Stdin => Err(EBADF),
@@ -3237,7 +5073,9 @@ fn write_fd(p: &mut Proc, fd: u64, data: &[u8]) -> Result<i64, i64> {
             let append = f.count & 2 != 0;
             let pos = f.pos;
             let used = l.tmp_bytes;
-            let Some(Some(buf)) = l.tmp.get_mut(&key) else { return Err(ENOENT) };
+            let Some(Some(buf)) = l.tmp.get_mut(&key) else {
+                return Err(ENOENT);
+            };
             let at = if append { buf.len() } else { pos };
             let end = at + data.len();
             let grow = end.saturating_sub(buf.len());
@@ -3255,7 +5093,7 @@ fn write_fd(p: &mut Proc, fd: u64, data: &[u8]) -> Result<i64, i64> {
             Ok(data.len() as i64)
         }
         Kind::RepoPush => {
-            let h = f.home.as_mut().unwrap();
+            let mut h = f.home.as_ref().unwrap().lock();
             if f.count != 0 || h.buf.len() + data.len() > 8192 {
                 return Err(EINVAL_); // already sent, or a request too long
             }
@@ -3271,35 +5109,53 @@ fn write_fd(p: &mut Proc, fd: u64, data: &[u8]) -> Result<i64, i64> {
                 return Err(EINVAL_);
             }
             if f.count.checked_add(v).map_or(true, |t| t > u64::MAX - 1) {
-                return if f.nonblock { Err(EAGAIN) } else { Err(block(l, Cond::Writable(fd), 0)) };
+                return if f.nonblock {
+                    Err(EAGAIN)
+                } else {
+                    Err(block(l, Cond::Writable(fd), 0))
+                };
             }
             f.count += v;
+            f.gen += 1;
             Ok(8)
         }
-        Kind::PipeW(i) => {
+        Kind::PipeW(i) | Kind::Pair(_, i) => {
             let nb = f.nonblock;
-            let Some(pp) = l.pipes.get_mut(i).and_then(|x| x.as_mut()) else { return Err(EPIPE) };
+            let Some(pp) = l.pipes.get_mut(i).and_then(|x| x.as_mut()) else {
+                return Err(EPIPE);
+            };
             if pp.readers == 0 {
                 raise(l, 13); // SIGPIPE (ends the program unless it's caught or ignored)
                 return Err(EPIPE);
             }
             let room = PIPE_CAP - pp.buf.len();
             if room == 0 {
-                return if nb { Err(EAGAIN) } else { Err(block(l, Cond::Writable(fd), 0)) };
+                return if nb {
+                    Err(EAGAIN)
+                } else {
+                    Err(block(l, Cond::Writable(fd), 0))
+                };
             }
             let k = data.len().min(room);
             pp.buf.extend(&data[..k]);
+            pp.gen += 1;
             Ok(k as i64)
         }
         Kind::Socket => {
             let s = f.sock.as_ref().unwrap();
-            let Some(conn) = s.conn else { return Err(ENOTCONN) };
-            l.later = Some(Later::Send { conn, data: data[..data.len().min(65536)].to_vec(), nonblock: s.nonblock });
+            let Some(conn) = s.conn else {
+                return Err(ENOTCONN);
+            };
+            l.later = Some(Later::Send {
+                conn,
+                data: data[..data.len().min(65536)].to_vec(),
+                nonblock: s.nonblock,
+            });
             Err(LATER)
         }
         Kind::Home => {
-            let pos = f.pos;
-            let h = f.home.as_mut().unwrap();
+            let mut h = f.home.as_ref().unwrap().lock();
+            let pos = h.pos;
             if !h.writable {
                 return Err(EBADF);
             }
@@ -3312,7 +5168,8 @@ fn write_fd(p: &mut Proc, fd: u64, data: &[u8]) -> Result<i64, i64> {
             }
             h.buf[at..at + data.len()].copy_from_slice(data);
             h.dirty = true;
-            f.pos = at + data.len();
+            h.pos = at + data.len();
+            f.pos = h.pos;
             Ok(data.len() as i64)
         }
         _ => Err(EBADF),
@@ -3321,35 +5178,97 @@ fn write_fd(p: &mut Proc, fd: u64, data: &[u8]) -> Result<i64, i64> {
 
 /// Answer one Linux system call. Err(i64::MIN) asks the caller to end the program.
 pub fn syscall(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i64> {
+    // Linux declares these calls' first argument `unsigned int fd`: only its low 32 bits
+    // count (Bun, for one, passes descriptors with tag bits above them).
+    let masked;
+    let f = if matches!(
+        f.rax,
+        0 | 1
+            | 3
+            | 5
+            | 8
+            | 16
+            | 17
+            | 18
+            | 19
+            | 20
+            | 72
+            | 73
+            | 74
+            | 75
+            | 77
+            | 78
+            | 81
+            | 91
+            | 93
+            | 217
+            | 295
+            | 296
+            | 327
+            | 328
+    ) && f.rdi >> 32 != 0
+    {
+        masked = SyscallFrame {
+            rdi: f.rdi & 0xFFFF_FFFF,
+            ..*f
+        };
+        &masked
+    } else {
+        f
+    };
+    // Everything read from the caller's memory is read before the call: a call may replace
+    // the address space (execve) or switch to another process of the family.
+    let path_arg = match f.rax {
+        2 | 4 | 6 | 21 | 89 | 90 | 137 | 80 | 83 | 84 | 87 | 59 => Some(f.rdi),
+        257 | 262 | 267 | 268 | 269 | 332 | 258 | 263 | 439 | 322 => Some(f.rsi),
+        _ => None,
+    };
+    let logging = p.linux.as_ref().is_some_and(|l| l.first.len() < 40000)
+        && !matches!(f.rax, 228 | 202 | 14 | 39 | 186 | 28 | 441 | 13);
+    let shown = if logging || path_arg.is_some() {
+        path_arg.map(|ptr| peek_path(space, ptr))
+    } else {
+        None
+    };
+    let opened = if f.rax == 2 || f.rax == 257 {
+        path_at(p, space, if f.rax == 2 { f.rdi } else { f.rsi }).ok()
+    } else {
+        None
+    };
     let r = syscall_inner(p, space, f);
-    if f.rax == 2 || f.rax == 257 {
+    if let Some(path) = opened {
         // Remember what an open opened (now, or when it finishes on the store).
-        let ptr = if f.rax == 2 { f.rdi } else { f.rsi };
-        if let Ok(path) = path_at(p, space, ptr) {
-            let l = p.linux.as_mut().unwrap();
-            match r {
-                Ok(fd) => set_fd_path(l, fd, path),
-                Err(LATER) => l.pending_path = Some(path),
-                _ => {}
-            }
+        let l = p.linux.as_mut().unwrap();
+        match r {
+            Ok(fd) => set_fd_path(l, fd, path),
+            Err(LATER) => l.pending_path = Some(path),
+            _ => {}
         }
     }
     if let Some(l) = p.linux.as_mut() {
         if l.recent.len() == 256 {
             l.recent.pop_front();
         }
-        let v = match r { Ok(v) => v, Err(e) => e };
+        let v = match r {
+            Ok(v) => v,
+            Err(e) => e,
+        };
         l.recent.push_back((f.rax as u16, f.rdi, f.rsi, v));
-        if (-4095..0).contains(&v) && l.failed.len() < 64 || l.failed.contains_key(&(f.rax as u16, v)) {
-            // For calls that take a path, the path (the first time), to see what was looked for.
-            let path_arg = match f.rax {
-                2 | 4 | 6 | 21 | 89 | 90 | 137 | 80 | 83 | 84 | 87 => Some(f.rdi),
-                257 | 262 | 267 | 268 | 269 | 332 | 258 | 263 | 439 => Some(f.rsi),
-                _ => None,
+        if logging {
+            let what = match &shown {
+                Some(s) => s.clone(),
+                None => alloc::format!("{:#x},{:#x}", f.rdi, f.rsi),
             };
+            let tid = l.tid;
+            l.first.push((f.rax as u16, v, what, tid));
+        }
+        if (-4095..0).contains(&v) && l.failed.len() < 64
+            || l.failed.contains_key(&(f.rax as u16, v))
+        {
+            // For calls that take a path, the path (the first time), to see what was looked for.
             let key = (f.rax as u16, v);
             if !l.failed.contains_key(&key) {
-                let path = path_arg.and_then(|ptr| copy_from_user(space, ptr, 96).ok()).map(|b| String::from_utf8_lossy(b.split(|&c| c == 0).next().unwrap_or(&[])).into_owned()).unwrap_or_default();
+                let path = shown.clone().unwrap_or_default();
                 l.failed.insert(key, (0, f.rdi, f.rsi, path));
             }
             let e = l.failed.get_mut(&key).unwrap();
@@ -3357,6 +5276,28 @@ pub fn syscall(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i64>
         }
     }
     r
+}
+
+/// Up to 96 bytes of a path argument, for diagnostics: read a page at a time, so it never
+/// touches memory past the string's own page unless the string goes on there.
+fn peek_path(space: Space, ptr: u64) -> String {
+    let mut out = Vec::new();
+    let mut at = ptr;
+    while out.len() < 96 {
+        let room = (PAGE - (at & (PAGE - 1))).min(96 - out.len() as u64);
+        let Ok(chunk) = copy_from_user(space, at, room) else {
+            break;
+        };
+        match chunk.iter().position(|&c| c == 0) {
+            Some(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                break;
+            }
+            None => out.extend_from_slice(&chunk),
+        }
+        at += room;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i64> {
@@ -3408,7 +5349,8 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 let mut all = Vec::new();
                 for k in 0..cnt as usize {
                     let base = u64::from_le_bytes(iov[k * 16..k * 16 + 8].try_into().unwrap());
-                    let len = u64::from_le_bytes(iov[k * 16 + 8..k * 16 + 16].try_into().unwrap()).min(65536 - all.len() as u64);
+                    let len = u64::from_le_bytes(iov[k * 16 + 8..k * 16 + 16].try_into().unwrap())
+                        .min(65536 - all.len() as u64);
                     all.extend_from_slice(&copy_from_user(space, base, len)?);
                 }
                 return write_fd(p, a, &all);
@@ -3416,7 +5358,8 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let mut total = 0i64;
             for k in 0..cnt as usize {
                 let base = u64::from_le_bytes(iov[k * 16..k * 16 + 8].try_into().unwrap());
-                let len = u64::from_le_bytes(iov[k * 16 + 8..k * 16 + 16].try_into().unwrap()).min(1 << 20);
+                let len = u64::from_le_bytes(iov[k * 16 + 8..k * 16 + 16].try_into().unwrap())
+                    .min(1 << 20);
                 if len > 0 {
                     let data = copy_from_user(space, base, len)?;
                     match write_fd(p, a, &data) {
@@ -3442,23 +5385,33 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             // open(path, flags) / openat(dirfd, path, flags)
             let (path, flags) = if nr == 2 { (a, b) } else { (b, c) };
             if let Some(req) = repo_path(p, space, path)? {
-        let l = p.linux.as_mut().unwrap();
-        if req == "push" {
-            if flags & 3 == 0 {
-                return Err(EACCES_);
+                let l = p.linux.as_mut().unwrap();
+                if req == "push" {
+                    if flags & 3 == 0 {
+                        return Err(EACCES_);
+                    }
+                    let f = File {
+                        home: home_ref(Home {
+                            key: String::new(),
+                            buf: Vec::new(),
+                            dirty: false,
+                            writable: true,
+                            append: true,
+                            pos: 0,
+                        }),
+                        ..File::plain(&[], Kind::RepoPush)
+                    };
+                    return add_file(l, f);
+                }
+                let (r, _) = l.repo.clone().unwrap();
+                l.later = Some(Later::RepoRead { repo: r, what: req });
+                return Err(LATER);
             }
-            let f = File { home: Some(Home { key: String::new(), buf: Vec::new(), dirty: false, writable: true, append: true }), ..File::plain(&[], Kind::RepoPush) };
-            return add_file(l, f);
-        }
-        let (r, _) = l.repo.clone().unwrap();
-        l.later = Some(Later::RepoRead { repo: r, what: req });
-        return Err(LATER);
-    }
-    let full = path_at(p, space, path)?;
-    if is_tmp(&full) {
-        return tmp_open(p.linux.as_mut().unwrap(), &full, flags);
-    }
-    if let Some(rel) = home_path(p, space, path)? {
+            let full = path_at(p, space, path)?;
+            if is_tmp(&full) {
+                return tmp_open(p.linux.as_mut().unwrap(), &full, flags);
+            }
+            if let Some(rel) = home_path(p, space, path)? {
                 // The app's private folder: finished after unlocking (the store may read the disk).
                 if rel.is_empty() || flags & 0x10000 != 0 {
                     p.linux.as_mut().unwrap().later = Some(Later::List { prefix: rel });
@@ -3467,14 +5420,20 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 }
                 return Err(LATER);
             }
-            if flags & 3 != 0 {
-                return Err(EROFS); // every other file here is read-only
+            if flags & 3 != 0
+                && !matches!(
+                    full.as_str(),
+                    "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/full"
+                )
+            {
+                return Err(EROFS); // every other file here is read-only (devices excepted)
             }
             if let Some(names) = system_listing(p, &full) {
                 return add_dir(p.linux.as_mut().unwrap(), names);
             }
             let mut file = open_path(p, space, path)?;
             file.cloexec = flags & 0x80000 != 0;
+            file.nonblock = flags & 0x800 != 0; // O_NONBLOCK
             let l = p.linux.as_mut().unwrap();
             if let Some(i) = l.files.iter().position(|x| x.is_none()) {
                 l.files[i] = Some(file);
@@ -3504,17 +5463,8 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 Some(x @ Some(_)) => {
                     let f = x.take().unwrap();
                     match f.kind {
-                        Kind::PipeR(i) | Kind::PipeW(i) => {
-                            if let Some(Some(pp)) = l.pipes.get_mut(i) {
-                                if matches!(f.kind, Kind::PipeR(_)) {
-                                    pp.readers = pp.readers.saturating_sub(1);
-                                } else {
-                                    pp.writers = pp.writers.saturating_sub(1);
-                                }
-                                if pp.readers == 0 && pp.writers == 0 {
-                                    l.pipes[i] = None;
-                                }
-                            }
+                        Kind::PipeR(_) | Kind::PipeW(_) | Kind::Pair(..) => {
+                            release_pipe_ends(l, f.kind)
                         }
                         Kind::Epoll(i) => {
                             if let Some(e) = l.epolls.get_mut(i) {
@@ -3532,9 +5482,17 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                         return Err(LATER);
                     }
                     if let Some(h) = f.home {
-                        if h.dirty {
-                            l.later = Some(Later::Flush { key: h.key, data: h.buf });
-                            return Err(LATER);
+                        // The last descriptor of a changed file saves it.
+                        if alloc::sync::Arc::strong_count(&h) == 1 {
+                            let mut g = h.lock();
+                            if g.dirty {
+                                g.dirty = false;
+                                l.later = Some(Later::Flush {
+                                    key: g.key.clone(),
+                                    data: core::mem::take(&mut g.buf),
+                                });
+                                return Err(LATER);
+                            }
                         }
                     }
                     Ok(0)
@@ -3543,11 +5501,19 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             }
         }
         4 | 6 if home_path(p, space, a)?.is_some() => {
-            p.linux.as_mut().unwrap().later = Some(Later::Stat { key: home_path(p, space, a)?.unwrap(), buf: b, statx: false });
+            p.linux.as_mut().unwrap().later = Some(Later::Stat {
+                key: home_path(p, space, a)?.unwrap(),
+                buf: b,
+                statx: false,
+            });
             Err(LATER)
         }
         262 if d & 0x1000 == 0 && home_path(p, space, b)?.is_some() => {
-            p.linux.as_mut().unwrap().later = Some(Later::Stat { key: home_path(p, space, b)?.unwrap(), buf: c, statx: false });
+            p.linux.as_mut().unwrap().later = Some(Later::Stat {
+                key: home_path(p, space, b)?.unwrap(),
+                buf: c,
+                statx: false,
+            });
             Err(LATER)
         }
         5 if a >= DIR_BASE as u64 => {
@@ -3559,9 +5525,17 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let ptr = if nr == 87 { a } else { b };
             let full = path_at(p, space, ptr)?;
             if is_tmp(&full) {
-                return tmp_remove(p.linux.as_mut().unwrap(), &full, nr == 263 && c & 0x200 != 0);
+                return tmp_remove(
+                    p.linux.as_mut().unwrap(),
+                    &full,
+                    nr == 263 && c & 0x200 != 0,
+                );
             }
             match home_path(p, space, ptr)? {
+                Some(k) if nr == 263 && c & 0x200 != 0 => {
+                    p.linux.as_mut().unwrap().later = Some(Later::Rmdir { key: k });
+                    Err(LATER)
+                }
                 Some(k) if !k.is_empty() => {
                     p.linux.as_mut().unwrap().later = Some(Later::Unlink { key: k });
                     Err(LATER)
@@ -3578,7 +5552,9 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     return Err(-18); // EXDEV: /tmp is its own place
                 }
                 let l = p.linux.as_mut().unwrap();
-                let Some(Some(data)) = l.tmp.remove(&fo) else { return Err(ENOENT) };
+                let Some(Some(data)) = l.tmp.remove(&fo) else {
+                    return Err(ENOENT);
+                };
                 if !tmp_parent_ok(l, &fnew) || matches!(l.tmp.get(&fnew), Some(None)) {
                     l.tmp.insert(fo, Some(data));
                     return Err(ENOENT);
@@ -3615,7 +5591,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 return Ok(0);
             }
             match home_path(p, space, ptr)? {
-                Some(_) => Ok(0),
+                Some(k) => {
+                    p.linux.as_mut().unwrap().later = Some(Later::Mkdir { key: k });
+                    Err(LATER)
+                }
                 None if full == "/" || KNOWN_DIRS.contains(&full.as_str()) => Err(EEXIST),
                 None => Err(EROFS),
             }
@@ -3623,20 +5602,34 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         74 | 75 => {
             // fsync / fdatasync: write a private-folder file through to the store now
             let l = p.linux.as_mut().unwrap();
-            let f = l.files.get_mut(a as usize).and_then(|x| x.as_mut()).ok_or(EBADF)?;
-            match f.home.as_mut() {
-                Some(h) if h.dirty => {
-                    h.dirty = false;
-                    l.later = Some(Later::Flush { key: h.key.clone(), data: h.buf.clone() });
+            let f = l
+                .files
+                .get_mut(a as usize)
+                .and_then(|x| x.as_mut())
+                .ok_or(EBADF)?;
+            let flush = f.home.as_ref().and_then(|h| {
+                let mut g = h.lock();
+                g.dirty.then(|| {
+                    g.dirty = false;
+                    (g.key.clone(), g.buf.clone())
+                })
+            });
+            match flush {
+                Some((key, data)) => {
+                    l.later = Some(Later::Flush { key, data });
                     Err(LATER)
                 }
-                _ => Ok(0),
+                None => Ok(0),
             }
         }
         217 => {
             // getdents64(fd, buf, count)
             let l = p.linux.as_mut().unwrap();
-            let dir = l.dirs.get_mut((a as usize).wrapping_sub(DIR_BASE)).and_then(|x| x.as_mut()).ok_or(EBADF)?;
+            let dir = l
+                .dirs
+                .get_mut((a as usize).wrapping_sub(DIR_BASE))
+                .and_then(|x| x.as_mut())
+                .ok_or(EBADF)?;
             let mut out = Vec::new();
             while dir.next < dir.names.len() {
                 let (name, is_dir) = &dir.names[dir.next];
@@ -3674,7 +5667,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 match home_path(p, space, b)? {
                     Some(key) => {
                         // The home folder is on the store: answered after the table is unlocked.
-                        p.linux.as_mut().unwrap().later = Some(Later::Stat { key, buf: f.r8, statx: true });
+                        p.linux.as_mut().unwrap().later = Some(Later::Stat {
+                            key,
+                            buf: f.r8,
+                            statx: true,
+                        });
                         return Err(LATER);
                     }
                     None => stat_path(p, space, b)?,
@@ -3698,19 +5695,32 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         8 => {
             // lseek(fd, off, whence)
             let l = p.linux.as_mut().unwrap();
-            let tsize = file_of(l, a).filter(|f| f.kind == Kind::Tmp).and_then(|f| l.tmp.get(&f.tkey)).map(|d| d.as_ref().map_or(0, |d| d.len()));
-            let file = l.files.get_mut(a as usize).and_then(|x| x.as_mut()).ok_or(EBADF)?;
+            let tsize = file_of(l, a)
+                .filter(|f| f.kind == Kind::Tmp)
+                .and_then(|f| l.tmp.get(&f.tkey))
+                .map(|d| d.as_ref().map_or(0, |d| d.len()));
+            let file = l
+                .files
+                .get_mut(a as usize)
+                .and_then(|x| x.as_mut())
+                .ok_or(EBADF)?;
             if !matches!(file.kind, Kind::Regular | Kind::Home | Kind::Tmp) {
                 return Err(ESPIPE);
             }
             let base = match c {
                 0 => 0i64,
-                1 => file.pos as i64,
-                2 => tsize.unwrap_or(file.bytes().len()) as i64,
+                1 => file.home.as_ref().map_or(file.pos, |h| h.lock().pos) as i64,
+                2 => tsize.unwrap_or(file.size()) as i64,
                 _ => return Err(EINVAL_),
             };
-            let at = base.checked_add(b as i64).filter(|&x| x >= 0).ok_or(EINVAL_)?;
+            let at = base
+                .checked_add(b as i64)
+                .filter(|&x| x >= 0)
+                .ok_or(EINVAL_)?;
             file.pos = at as usize;
+            if let Some(h) = file.home.as_ref() {
+                h.lock().pos = at as usize;
+            }
             Ok(at)
         }
         9 => {
@@ -3737,16 +5747,24 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 &[]
             } else {
                 let l = p.linux.as_ref().unwrap();
-                let file = l.files.get(fd as usize).and_then(|x| x.as_ref()).ok_or(EBADF)?;
+                let file = l
+                    .files
+                    .get(fd as usize)
+                    .and_then(|x| x.as_ref())
+                    .ok_or(EBADF)?;
                 match file.kind {
                     Kind::Regular => file.data,
                     // The app's own files: a private copy, never executable (they aren't signed).
                     Kind::Home if prot & 4 == 0 => {
-                        owned = file.bytes().to_vec();
+                        owned = file.with_bytes(|b| b.to_vec());
                         &owned
                     }
                     Kind::Tmp if prot & 4 == 0 => {
-                        owned = l.tmp.get(&file.tkey).and_then(|d| d.clone()).unwrap_or_default();
+                        owned = l
+                            .tmp
+                            .get(&file.tkey)
+                            .and_then(|d| d.clone())
+                            .unwrap_or_default();
                         &owned
                     }
                     _ => return Err(EACCES),
@@ -3767,7 +5785,9 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 addr
             } else {
                 let v = p.heap_next;
-                if v.checked_add(bytes + PAGE).map_or(true, |e| e > GROW_REGION.0) {
+                if v.checked_add(bytes + PAGE)
+                    .map_or(true, |e| e > GROW_REGION.0)
+                {
                     return Err(-12);
                 }
                 p.heap_next += bytes + PAGE;
@@ -3778,7 +5798,9 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 lazy_add(space, va, va + bytes, prot & 3)?;
                 return Ok(va as i64);
             }
-            let fl = USER | if prot & 2 != 0 { WRITABLE } else { 0 } | if prot & 4 != 0 { 0 } else { NO_EXECUTE };
+            let fl = USER
+                | if prot & 2 != 0 { WRITABLE } else { 0 }
+                | if prot & 4 != 0 { 0 } else { NO_EXECUTE };
             for i in 0..bytes / PAGE {
                 let mut page = [0u8; PAGE as usize];
                 let at = (off + i * PAGE) as usize;
@@ -3791,6 +5813,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 }
             }
             p.heap_used += bytes;
+            note_file_pages(
+                space,
+                va,
+                va + (data.len().saturating_sub(off as usize) as u64).min(bytes),
+            );
             if prot & 4 != 0 {
                 p.linux.as_mut().unwrap().code.push((va, va + bytes));
             }
@@ -3801,7 +5828,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             // files and were never writable since; PROT_NONE unmaps.
             let bytes = b.checked_add(PAGE - 1).ok_or(EINVAL_)? & !(PAGE - 1);
             // Refusing execute comes first: wherever it is, data never becomes code.
-            if c & 6 == 6 || (c & 4 != 0 && (0..bytes / PAGE).any(|i| !p.linux.as_ref().unwrap().is_code(a + i * PAGE))) {
+            if c & 6 == 6
+                || (c & 4 != 0
+                    && (0..bytes / PAGE).any(|i| !p.linux.as_ref().unwrap().is_code(a + i * PAGE)))
+            {
                 return Err(EACCES);
             }
             if a % PAGE != 0 || !in_program_range(a, bytes) {
@@ -3809,7 +5839,12 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             }
             // PROT_NONE keeps the contents (as on Linux): the pages just stop being the
             // program's to touch (kernel-only) until it allows them again.
-            let fl = if c & 7 == 0 { NO_EXECUTE } else { USER | if c & 2 != 0 { WRITABLE } else { 0 } | if c & 4 != 0 { 0 } else { NO_EXECUTE } };
+            let fl = if c & 7 == 0 {
+                NO_EXECUTE
+            } else {
+                USER | if c & 2 != 0 { WRITABLE } else { 0 }
+                    | if c & 4 != 0 { 0 } else { NO_EXECUTE }
+            };
             {
                 // Reserved memory follows the new rights when its pages are first touched.
                 for (s1, e1) in lazy_overlaps(space, a, a + bytes) {
@@ -3860,7 +5895,23 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         }
         327 => {
             // preadv2(fd, iov, n, offset, flags): readv at an offset (-1: at the file position)
-            if f.r8 == u64::MAX {
+            if f.r8 == u64::MAX || f.r10 == u64::MAX {
+                // RWF_NOWAIT (8): this read never waits, as if the descriptor were non-blocking.
+                if f.r9 & 8 != 0 {
+                    let l = p.linux.as_mut().unwrap();
+                    let fl = l
+                        .files
+                        .get_mut(a as usize)
+                        .and_then(|x| x.as_mut())
+                        .ok_or(EBADF)?;
+                    let was = fl.nonblock;
+                    fl.nonblock = true;
+                    let r = syscall_inner(p, space, &SyscallFrame { rax: 19, ..*f });
+                    if let Some(Some(fl)) = p.linux.as_mut().unwrap().files.get_mut(a as usize) {
+                        fl.nonblock = was;
+                    }
+                    return r;
+                }
                 return syscall_inner(p, space, &SyscallFrame { rax: 19, ..*f });
             }
             let cnt = c.min(64);
@@ -3872,7 +5923,18 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 if len == 0 {
                     continue;
                 }
-                let got = syscall_inner(p, space, &SyscallFrame { rax: 17, rdi: a, rsi: base, rdx: len, r10: d.wrapping_add(total), ..*f })? as u64;
+                let got = syscall_inner(
+                    p,
+                    space,
+                    &SyscallFrame {
+                        rax: 17,
+                        rdi: a,
+                        rsi: base,
+                        rdx: len,
+                        r10: d.wrapping_add(total),
+                        ..*f
+                    },
+                )? as u64;
                 total += got;
                 if got < len {
                     break;
@@ -3885,7 +5947,13 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             // accept it; signed read-only files refuse it, as a file one doesn't own would.
             let l = p.linux.as_ref().unwrap();
             match file_of(l, a) {
-                None if (a as usize) >= DIR_BASE && l.dirs.get(a as usize - DIR_BASE).is_some_and(|x| x.is_some()) => Ok(0),
+                None if (a as usize) >= DIR_BASE
+                    && l.dirs
+                        .get(a as usize - DIR_BASE)
+                        .is_some_and(|x| x.is_some()) =>
+                {
+                    Ok(0)
+                }
                 None => Err(EBADF),
                 Some(f) if f.kind == Kind::Regular => Err(EPERM_),
                 Some(_) => Ok(0),
@@ -3914,7 +5982,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     2
                 } else {
                     stat_path(p, space, a)?;
-                    if full == "/tmp" || full.starts_with("/tmp/") { 1 } else { 0 }
+                    if full == "/tmp" || full.starts_with("/tmp/") {
+                        1
+                    } else {
+                        0
+                    }
                 };
                 (k, b)
             } else {
@@ -3923,19 +5995,32 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     Some(f) if f.kind == Kind::Tmp => 1,
                     Some(f) if f.kind == Kind::Home => 2,
                     Some(_) => 0,
-                    None if (a as usize) >= DIR_BASE && l.dirs.get(a as usize - DIR_BASE).is_some_and(|x| x.is_some()) => 0,
+                    None if (a as usize) >= DIR_BASE
+                        && l.dirs
+                            .get(a as usize - DIR_BASE)
+                            .is_some_and(|x| x.is_some()) =>
+                    {
+                        0
+                    }
                     None => return Err(EBADF),
                 };
                 (k, b)
             };
             let l = p.linux.as_ref().unwrap();
             let (ftype, blocks, free, flags): (u64, u64, u64, u64) = match kind {
-                1 => (0x0102_1994, TMP_BYTES as u64 / PAGE, (TMP_BYTES as u64).saturating_sub(l.tmp_bytes as u64) / PAGE, 0),
+                1 => (
+                    0x0102_1994,
+                    TMP_BYTES as u64 / PAGE,
+                    (TMP_BYTES as u64).saturating_sub(l.tmp_bytes as u64) / PAGE,
+                    0,
+                ),
                 2 => (0xEF53, 1 << 20, 1 << 19, 0),
                 _ => (0xEF53, 1 << 18, 0, 1), // ST_RDONLY
             };
             let mut st = [0u8; 120];
-            let vals = [ftype, PAGE, blocks, free, free, 65536, 32768, 0, 255, PAGE, flags];
+            let vals = [
+                ftype, PAGE, blocks, free, free, 65536, 32768, 0, 255, PAGE, flags,
+            ];
             for (i, v) in vals.iter().enumerate() {
                 st[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
             }
@@ -3945,24 +6030,42 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         17 => {
             // pread64(fd, buf, count, offset): read without moving the file position
             let l = p.linux.as_mut().unwrap();
-            let tdata = file_of(l, a).filter(|f| f.kind == Kind::Tmp).and_then(|f| l.tmp.get(&f.tkey)).and_then(|d| d.clone());
-            let file = l.files.get_mut(a as usize).and_then(|x| x.as_mut()).ok_or(EBADF)?;
+            let tdata = file_of(l, a)
+                .filter(|f| f.kind == Kind::Tmp)
+                .and_then(|f| l.tmp.get(&f.tkey))
+                .and_then(|d| d.clone());
+            let file = l
+                .files
+                .get_mut(a as usize)
+                .and_then(|x| x.as_mut())
+                .ok_or(EBADF)?;
             if file.kind != Kind::Regular && file.kind != Kind::Home && file.kind != Kind::Tmp {
                 return Err(ESPIPE);
             }
-            let data: &[u8] = match &tdata {
-                Some(d) => d,
-                None => file.bytes(),
+            let copy = |data: &[u8]| {
+                let start = (d as usize).min(data.len());
+                let take = (c.min(1 << 20) as usize).min(data.len() - start);
+                copy_to_user(space, b, &data[start..start + take]).map(|_| take)
             };
-            let start = (d as usize).min(data.len());
-            let take = (c.min(1 << 20) as usize).min(data.len() - start);
-            copy_to_user(space, b, &data[start..start + take])?;
+            let take = match &tdata {
+                Some(t) => copy(t)?,
+                None => file.with_bytes(copy)?,
+            };
             Ok(take as i64)
         }
         25 => {
             // mremap(old, old_size, new_size, flags): grow by moving (MREMAP_MAYMOVE) or shrink
-            let (old, osz, nsz) = (a, (b + PAGE - 1) & !(PAGE - 1), (c + PAGE - 1) & !(PAGE - 1));
-            if old % PAGE != 0 || osz == 0 || nsz == 0 || old < HEAP_REGION || old.checked_add(osz).map_or(true, |e| e > GROW_REGION.0) {
+            let (old, osz, nsz) = (
+                a,
+                (b + PAGE - 1) & !(PAGE - 1),
+                (c + PAGE - 1) & !(PAGE - 1),
+            );
+            if old % PAGE != 0
+                || osz == 0
+                || nsz == 0
+                || old < HEAP_REGION
+                || old.checked_add(osz).map_or(true, |e| e > GROW_REGION.0)
+            {
                 return Err(EINVAL_);
             }
             if nsz <= osz {
@@ -3981,9 +6084,18 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let new = map_anon(p, space, nsz)?;
             lazy_remove(space, old, old + osz);
             for i in 0..osz / PAGE {
-                let (src, dst) = (space.translate(old + i * PAGE), space.translate(new + i * PAGE));
+                let (src, dst) = (
+                    space.translate(old + i * PAGE),
+                    space.translate(new + i * PAGE),
+                );
                 if let (Some(s), Some(t)) = (src, dst) {
-                    unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(s.phys) as *const u8, phys_to_virt(t.phys) as *mut u8, PAGE as usize) };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            phys_to_virt(s.phys) as *const u8,
+                            phys_to_virt(t.phys) as *mut u8,
+                            PAGE as usize,
+                        )
+                    };
                 }
                 if let Some(fr) = space.unmap(old + i * PAGE) {
                     release_frame(p.linux.as_mut().unwrap(), fr);
@@ -4006,7 +6118,9 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 }
                 let mut va = old_end;
                 while va < new_end {
-                    if space.translate(va).is_none() && map_fresh(space, va, USER | WRITABLE | NO_EXECUTE, &[]).is_err() {
+                    if space.translate(va).is_none()
+                        && map_fresh(space, va, USER | WRITABLE | NO_EXECUTE, &[]).is_err()
+                    {
                         return Ok(cur as i64);
                     }
                     va += PAGE;
@@ -4037,8 +6151,15 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 }
                 let n = copy_from_user(space, b, 32)?;
                 let g = |k: usize| u64::from_le_bytes(n[k * 8..k * 8 + 8].try_into().unwrap());
-                let act = SigAction { handler: g(0), flags: g(1), restorer: g(2), mask: g(3) & !UNBLOCKABLE };
-                if act.handler > 1 && (!is_canonical_user(act.handler) || !is_canonical_user(act.restorer)) {
+                let act = SigAction {
+                    handler: g(0),
+                    flags: g(1),
+                    restorer: g(2),
+                    mask: g(3) & !UNBLOCKABLE,
+                };
+                if act.handler > 1
+                    && (!is_canonical_user(act.handler) || !is_canonical_user(act.restorer))
+                {
                     return Err(EFAULT_);
                 }
                 l.actions[a as usize] = act;
@@ -4100,8 +6221,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             sock_of(p.linux.as_mut().unwrap(), a)?.nonblock = on;
             Ok(0)
         }
-        16 if file_of(p.linux.as_ref().unwrap(), a).is_some_and(|f| f.kind == Kind::Tty) => tty_ioctl(p, space, a, b, c),
-        16 => Err(ENOTTY),         // ioctl: stdout is not a terminal (as when redirected)
+        16 if file_of(p.linux.as_ref().unwrap(), a).is_some_and(|f| f.kind == Kind::Tty) => {
+            tty_ioctl(p, space, a, b, c)
+        }
+        16 => Err(ENOTTY), // ioctl: stdout is not a terminal (as when redirected)
         109 => setpgid(p, a, b),
         111 => Ok(group_of(p, 0)?.1 as i64), // getpgrp
         121 => Ok(group_of(p, a)?.1 as i64), // getpgid
@@ -4112,7 +6235,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let l = p.linux.as_mut().unwrap();
             let k = l.cur;
             let me = l.procs[k].pid;
-            if l.procs.iter().any(|i| i.pgid == me && i.state == PState::Running) {
+            if l.procs
+                .iter()
+                .any(|i| i.pgid == me && i.state == PState::Running)
+            {
                 return Err(EPERM_);
             }
             l.procs[k].pgid = me;
@@ -4134,12 +6260,24 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             if is_tmp(&full) {
                 return tmp_remove(p.linux.as_mut().unwrap(), &full, true);
             }
-            Err(EROFS)
+            match home_path(p, space, a)? {
+                Some(k) => {
+                    p.linux.as_mut().unwrap().later = Some(Later::Rmdir { key: k });
+                    Err(LATER)
+                }
+                None => Err(EROFS),
+            }
         }
         77 if file_of(p.linux.as_ref().unwrap(), a).is_some_and(|f| f.kind == Kind::Home) => {
             // ftruncate of a home-folder file: it is held while open and saved when closed
             let l = p.linux.as_mut().unwrap();
-            let h = l.files.get_mut(a as usize).and_then(|x| x.as_mut()).and_then(|f| f.home.as_mut()).ok_or(EBADF)?;
+            let hr = l
+                .files
+                .get(a as usize)
+                .and_then(|x| x.as_ref())
+                .and_then(|f| f.home.clone())
+                .ok_or(EBADF)?;
+            let mut h = hr.lock();
             if !h.writable {
                 return Err(EINVAL_); // Linux: not open for writing
             }
@@ -4154,14 +6292,20 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         76 | 77 => {
             // truncate(path, len) / ftruncate(fd, len): /tmp files
             let l_key = if nr == 77 {
-                file_of(p.linux.as_ref().unwrap(), a).filter(|f| f.kind == Kind::Tmp).map(|f| f.tkey.clone())
+                file_of(p.linux.as_ref().unwrap(), a)
+                    .filter(|f| f.kind == Kind::Tmp)
+                    .map(|f| f.tkey.clone())
             } else {
                 Some(path_at(p, space, a)?).filter(|x| is_tmp(x))
             };
-            let Some(key) = l_key else { return Err(EINVAL_) };
+            let Some(key) = l_key else {
+                return Err(EINVAL_);
+            };
             let l = p.linux.as_mut().unwrap();
             let used = l.tmp_bytes;
-            let Some(Some(d)) = l.tmp.get_mut(&key) else { return Err(ENOENT) };
+            let Some(Some(d)) = l.tmp.get_mut(&key) else {
+                return Err(ENOENT);
+            };
             let n = b as usize;
             if n > d.len() && used + (n - d.len()) > TMP_BYTES {
                 return Err(-27); // EFBIG
@@ -4174,9 +6318,14 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         80 => {
             // chdir(path): a folder this program can see
             let full = path_at(p, space, a)?;
-            let ok = full == "/" || KNOWN_DIRS.contains(&full.as_str()) || full == "/tmp"
-                || p.linux.as_ref().is_some_and(|l| matches!(l.tmp.get(&full), Some(None)))
-                || (p.caps & super::CAP_STORE != 0 && (full == "/home" || full.starts_with("/home/")));
+            let ok = full == "/"
+                || KNOWN_DIRS.contains(&full.as_str())
+                || full == "/tmp"
+                || p.linux
+                    .as_ref()
+                    .is_some_and(|l| matches!(l.tmp.get(&full), Some(None)))
+                || (p.caps & super::CAP_STORE != 0
+                    && (full == "/home" || full.starts_with("/home/")));
             if !ok {
                 return Err(ENOENT);
             }
@@ -4194,7 +6343,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         }
         35 | 230 => {
             // nanosleep(req, rem) / clock_nanosleep(clock, flags, req, rem)
-            let until = if nr == 35 { until_us(space, a, false, false)? } else { until_us(space, c, b & 1 != 0, a == 0)? };
+            let until = if nr == 35 {
+                until_us(space, a, false, false)?
+            } else {
+                until_us(space, c, b & 1 != 0, a == 0)?
+            };
             if until <= time::now_us() {
                 return Ok(0);
             }
@@ -4210,7 +6363,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         110 => {
             // getppid: its parent in the family (the cell's program: 1)
             let l = p.linux.as_ref().unwrap();
-            Ok(l.procs.get(l.cur).and_then(|i| i.parent).map_or(1, |pk| l.procs[pk].pid) as i64)
+            Ok(l.procs
+                .get(l.cur)
+                .and_then(|i| i.parent)
+                .map_or(1, |pk| l.procs[pk].pid) as i64)
         }
         57 | 58 => fork(p, space, f, nr == 58, 0, 0x11), // fork, vfork (SIGCHLD)
         34 => Err(block(p.linux.as_mut().unwrap(), Cond::Never, 0)), // pause: until a signal
@@ -4219,11 +6375,19 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let l = p.linux.as_mut().unwrap();
             let f = file_of(l, b).ok_or(EBADF)?;
             let data: Vec<u8> = match f.kind {
-                Kind::Tmp => l.tmp.get(&f.tkey).and_then(|d| d.clone()).unwrap_or_default(),
-                Kind::Regular | Kind::Home => f.bytes().to_vec(),
+                Kind::Tmp => l
+                    .tmp
+                    .get(&f.tkey)
+                    .and_then(|d| d.clone())
+                    .unwrap_or_default(),
+                Kind::Regular | Kind::Home => f.with_bytes(|b| b.to_vec()),
                 _ => return Err(EINVAL_),
             };
-            let start = if c != 0 { u64::from_le_bytes(copy_from_user(space, c, 8)?.try_into().unwrap()) as usize } else { f.pos };
+            let start = if c != 0 {
+                u64::from_le_bytes(copy_from_user(space, c, 8)?.try_into().unwrap()) as usize
+            } else {
+                f.pos
+            };
             let start = start.min(data.len());
             let take = (d as usize).min(data.len() - start).min(1 << 20);
             let n = write_fd(p, a, &data[start..start + take])?;
@@ -4255,7 +6419,17 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         }
         105 | 106 | 113 | 114 | 117 | 119 => {
             // setuid / setgid / setreuid / setregid / setresuid / setresgid: only to itself
-            if [a, b, c].iter().take(if nr <= 106 { 1 } else if nr <= 114 { 2 } else { 3 }).all(|&x| x == 1000 || x == u64::MAX || x == 0xFFFF_FFFF) {
+            if [a, b, c]
+                .iter()
+                .take(if nr <= 106 {
+                    1
+                } else if nr <= 114 {
+                    2
+                } else {
+                    3
+                })
+                .all(|&x| x == 1000 || x == u64::MAX || x == 0xFFFF_FFFF)
+            {
                 Ok(0)
             } else {
                 Err(EPERM_)
@@ -4280,8 +6454,12 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             Err(EXEC)
         }
         61 => wait_child(p, space, a as i32 as i64, b, c), // wait4(pid, status, options, rusage)
-        102 | 104 | 107 | 108 => Ok(1000),       // getuid, getgid, geteuid, getegid
-        60 if { let l = p.linux.as_ref().unwrap(); l.others.iter().any(|t| t.proc == l.cur) } => {
+        102 | 104 | 107 | 108 => Ok(1000),                 // getuid, getgid, geteuid, getegid
+        60 if {
+            let l = p.linux.as_ref().unwrap();
+            l.others.iter().any(|t| t.proc == l.cur)
+        } =>
+        {
             // exit: this thread only. Its id slot is cleared and a joiner woken.
             let l = p.linux.as_mut().unwrap();
             if l.clear_tid != 0 && copy_to_user(space, l.clear_tid, &0u32.to_le_bytes()).is_ok() {
@@ -4330,7 +6508,19 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             // A new thread inherits the mask; nothing pending; no alternate stack.
             let sigmask = l.sigmask;
             let proc = l.cur;
-            l.others.push(Thread { tid, ctx, fx: clean_fx(), fs_base, clear_tid, wait: Wait::Ready, sigmask, sigpending: 0, altstack: (0, 0), proc, suspend_mask: None });
+            l.others.push(Thread {
+                tid,
+                ctx,
+                fx: clean_fx(),
+                fs_base,
+                clear_tid,
+                wait: Wait::Ready,
+                sigmask,
+                sigpending: 0,
+                altstack: (0, 0),
+                proc,
+                suspend_mask: None,
+            });
             l.threads_made += 1;
             start_slicing();
             Ok(tid as i64)
@@ -4349,7 +6539,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 return Err(EBADF);
             }
             if a == b {
-                return if nr == 292 { Err(EINVAL_) } else { Ok(b as i64) };
+                return if nr == 292 {
+                    Err(EINVAL_)
+                } else {
+                    Ok(b as i64)
+                };
             }
             if b as usize >= MAX_FDS {
                 return Err(EBADF);
@@ -4357,7 +6551,32 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let mut f = dup_file(l, a)?;
             f.cloexec = nr == 292 && c & 0x80000 != 0;
             if file_of(l, b).is_some() {
-                close_simple(l, b)?;
+                if let Err(e) = close_simple(l, b) {
+                    // The target is the last copy of a changed private-folder file: it is
+                    // saved first (on the store, unlocked), then the copy is placed.
+                    let home = file_of(l, b)
+                        .and_then(|t| t.home.clone())
+                        .filter(|_| e == -16);
+                    release_pipe_ends(l, f.kind); // the copy made above is not placed yet
+                    let Some(h) = home else { return Err(e) };
+                    let (key, data) = {
+                        let mut g = h.lock();
+                        g.dirty = false;
+                        (g.key.clone(), g.buf.clone())
+                    };
+                    l.files[b as usize] = None;
+                    for e in l.epolls.iter_mut().flatten() {
+                        e.items.retain(|&(x, _, _)| x != b);
+                    }
+                    l.later = Some(Later::FlushDup {
+                        key,
+                        data,
+                        old: a,
+                        new: b,
+                        cloexec: f.cloexec,
+                    });
+                    return Err(LATER);
+                }
             }
             place_file(l, b as usize, f)
         }
@@ -4385,7 +6604,17 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             if a != 2 || b & 0xF != 1 || (c != 0 && c != 6) {
                 return Err(EAFNOSUPPORT); // no UDP (so no DNS of its own), no IPv6, no raw sockets
             }
-            let f = File { sock: Some(Sock { conn: None, nonblock: b & 0x800 != 0, error: 0, peer: ([0; 4], 0), ready: (false, true, 0x10) }), cloexec: b & 0x80000 != 0, ..File::plain(&[], Kind::Socket) };
+            let f = File {
+                sock: Some(Sock {
+                    conn: None,
+                    nonblock: b & 0x800 != 0,
+                    error: 0,
+                    peer: ([0; 4], 0),
+                    ready: (false, true, 0x10),
+                }),
+                cloexec: b & 0x80000 != 0,
+                ..File::plain(&[], Kind::Socket)
+            };
             if let Some(i) = l.files.iter().position(|x| x.is_none()) {
                 l.files[i] = Some(f);
                 return Ok(i as i64);
@@ -4415,8 +6644,48 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 sock_of(l, a)?.error = EPERM_;
                 return Err(EPERM_); // not on the program's list: blocked, as by a firewall
             };
-            l.later = Some(Later::Connect { fd: a, host, port, nonblock });
+            l.later = Some(Later::Connect {
+                fd: a,
+                host,
+                port,
+                nonblock,
+            });
             Err(LATER)
+        }
+        44 | 45
+            if file_of(p.linux.as_ref().unwrap(), a)
+                .is_some_and(|x| matches!(x.kind, Kind::Pair(..))) =>
+        {
+            // send/recv on a socketpair end: its pipes, with MSG_DONTWAIT (0x40) as a
+            // non-blocking call and MSG_NOSIGNAL (0x4000) as no SIGPIPE.
+            if nr == 45 && d & 2 != 0 {
+                return Err(ENOSYS_); // MSG_PEEK isn't supported yet
+            }
+            let l = p.linux.as_mut().unwrap();
+            let fl = l
+                .files
+                .get_mut(a as usize)
+                .and_then(|x| x.as_mut())
+                .ok_or(EBADF)?;
+            let was = fl.nonblock;
+            if d & 0x40 != 0 {
+                fl.nonblock = true;
+            }
+            let r = if nr == 45 {
+                read_fd(p, space, a, b, c)
+            } else {
+                let data = copy_from_user(space, b, c.min(65536))?;
+                let masked = p.linux.as_ref().unwrap().sigpending & bit(13);
+                let r = write_fd(p, a, &data);
+                if d & 0x4000 != 0 && masked == 0 {
+                    p.linux.as_mut().unwrap().sigpending &= !bit(13); // MSG_NOSIGNAL: no SIGPIPE
+                }
+                r
+            };
+            if let Some(Some(fl)) = p.linux.as_mut().unwrap().files.get_mut(a as usize) {
+                fl.nonblock = was;
+            }
+            r
         }
         44 => {
             // sendto(fd, buf, len, flags, addr, alen): connected sockets only
@@ -4446,7 +6715,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         51 | 52 => {
             // getsockname / getpeername(fd, addr, alen)
             let s = sock_of(p.linux.as_mut().unwrap(), a)?;
-            let (ip, port) = if nr == 52 { s.peer } else { ([10, 0, 2, 15], 0) };
+            let (ip, port) = if nr == 52 {
+                s.peer
+            } else {
+                ([10, 0, 2, 15], 0)
+            };
             if nr == 52 && s.conn.is_none() {
                 return Err(ENOTCONN);
             }
@@ -4486,7 +6759,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     return Ok(alloc::vec![0; words as usize]);
                 }
                 let raw = copy_from_user(space, ptr, words * 8)?;
-                Ok(raw.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
+                Ok(raw
+                    .chunks(8)
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .collect())
             };
             let (rs, ws) = (get(b)?, get(c)?);
             let timeout_us = if e == 0 {
@@ -4498,7 +6774,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 if sec < 0 || !(0..1_000_000).contains(&usec) {
                     return Err(EINVAL_);
                 }
-                Some((sec as u64).saturating_mul(1_000_000).saturating_add(usec as u64))
+                Some(
+                    (sec as u64)
+                        .saturating_mul(1_000_000)
+                        .saturating_add(usec as u64),
+                )
             } else {
                 Some(until_us(space, e, false, false)?.saturating_sub(time::now_us()))
             };
@@ -4507,7 +6787,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let mut wo = alloc::vec![0u64; words as usize];
             let mut count = 0i64;
             for fd in 0..n {
-                let (wr, ww) = (rs[(fd / 64) as usize] >> (fd % 64) & 1 != 0, ws[(fd / 64) as usize] >> (fd % 64) & 1 != 0);
+                let (wr, ww) = (
+                    rs[(fd / 64) as usize] >> (fd % 64) & 1 != 0,
+                    ws[(fd / 64) as usize] >> (fd % 64) & 1 != 0,
+                );
                 if !wr && !ww {
                     continue;
                 }
@@ -4546,7 +6829,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let raw = copy_from_user(space, a, n * 8)?;
             let timeout_us = if nr == 7 {
                 let ms = c as i32;
-                if ms < 0 { None } else { Some(ms as u64 * 1000) }
+                if ms < 0 {
+                    None
+                } else {
+                    Some(ms as u64 * 1000)
+                }
             } else if c == 0 {
                 None
             } else {
@@ -4569,7 +6856,8 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     // What the descriptor really is ready for (a terminal waits for keys, a pipe
                     // for its writer); errors and hang-ups are reported whatever was asked.
                     let (r, w, e) = fd_ready(l, fd);
-                    let ev = (if r { 1 } else { 0 } | if w { 4 } else { 0 }) & want | (e as i16 & 0x18);
+                    let ev =
+                        (if r { 1 } else { 0 } | if w { 4 } else { 0 }) & want | (e as i16 & 0x18);
                     ready.push((i, ev));
                     if fd < 64 {
                         if want & 1 != 0 {
@@ -4581,7 +6869,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     } else {
                         wait_r = u64::MAX; // a descriptor past 63 can't be waited on: don't wait
                     }
-                } else if l.dirs.get((fd as usize).wrapping_sub(DIR_BASE)).is_some_and(|x| x.is_some()) {
+                } else if l
+                    .dirs
+                    .get((fd as usize).wrapping_sub(DIR_BASE))
+                    .is_some_and(|x| x.is_some())
+                {
                     ready.push((i, want & 5));
                 } else {
                     ready.push((i, 0x20)); // POLLNVAL
@@ -4595,14 +6887,26 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 if k == 0 && timeout_us != Some(0) && wait_r != u64::MAX && (wait_r | wait_w) != 0 {
                     // Nothing ready: wait until one is (the call runs again), or time out (0).
                     let until = timeout_us.map_or(0, |t| time::now_us() + t.max(1));
-                    return Err(block(l, Cond::Fds { r: wait_r, w: wait_w }, until));
+                    return Err(block(
+                        l,
+                        Cond::Fds {
+                            r: wait_r,
+                            w: wait_w,
+                        },
+                        until,
+                    ));
                 }
                 for (i, ev) in &ready {
                     copy_to_user(space, a + *i as u64 * 8 + 6, &ev.to_le_bytes())?;
                 }
                 return Ok(k);
             }
-            l.later = Some(Later::Poll { fds: socks, ready, ptr: a, timeout_us });
+            l.later = Some(Later::Poll {
+                fds: socks,
+                ready,
+                ptr: a,
+                timeout_us,
+            });
             Err(LATER)
         }
         28 => {
@@ -4624,7 +6928,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         63 => {
             // uname: six 65-byte fields
             let mut u = [0u8; 390];
-            for (i, s) in ["Linux", "nova", "6.1.0-nova", "#1 NOVA", "x86_64", "(none)"].iter().enumerate() {
+            for (i, s) in ["Linux", "nova", "6.1.0-nova", "#1 NOVA", "x86_64", "(none)"]
+                .iter()
+                .enumerate()
+            {
                 u[i * 65..i * 65 + s.len()].copy_from_slice(s.as_bytes());
             }
             copy_to_user(space, a, &u)?;
@@ -4633,7 +6940,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         72 => {
             // fcntl: duplicate, close-on-exec, O_NONBLOCK
             let l = p.linux.as_mut().unwrap();
-            let open = l.files.get(a as usize).is_some_and(|x| x.is_some()) || l.dirs.get((a as usize).wrapping_sub(DIR_BASE)).is_some_and(|x| x.is_some());
+            let open = l.files.get(a as usize).is_some_and(|x| x.is_some())
+                || l.dirs
+                    .get((a as usize).wrapping_sub(DIR_BASE))
+                    .is_some_and(|x| x.is_some());
             if !open {
                 return Err(EBADF);
             }
@@ -4642,7 +6952,9 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     // F_DUPFD / F_DUPFD_CLOEXEC: the lowest free descriptor >= c
                     let mut f = dup_file(l, a)?;
                     f.cloexec = b == 1030;
-                    let at = (c as usize..MAX_FDS).find(|&i| l.files.get(i).map_or(true, |x| x.is_none())).ok_or(EMFILE)?;
+                    let at = (c as usize..MAX_FDS)
+                        .find(|&i| l.files.get(i).map_or(true, |x| x.is_none()))
+                        .ok_or(EMFILE)?;
                     return place_file(l, at, f);
                 }
                 1 => return Ok(file_of(l, a).map_or(0, |f| f.cloexec as i64)), // F_GETFD
@@ -4660,6 +6972,26 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     s.nonblock = c & 0x800 != 0; // F_SETFL
                     Ok(0)
                 }
+                (3 | 4, _) => {
+                    // Other descriptors: O_NONBLOCK is the one status flag that changes anything.
+                    let f = l
+                        .files
+                        .get_mut(a as usize)
+                        .and_then(|x| x.as_mut())
+                        .ok_or(EBADF)?;
+                    if b == 4 {
+                        f.nonblock = c & 0x800 != 0;
+                        return Ok(0);
+                    }
+                    let mode = match f.kind {
+                        Kind::Stdout | Kind::PipeW(_) => 1,
+                        Kind::Tty | Kind::Event | Kind::Null | Kind::Pair(..) => 2,
+                        Kind::Home if f.home.as_ref().is_some_and(|h| h.lock().writable) => 2,
+                        Kind::Tmp if f.count & 1 != 0 => 2,
+                        _ => 0,
+                    };
+                    Ok(mode | if f.nonblock { 0x800 } else { 0 })
+                }
                 _ => Ok(0),
             }
         }
@@ -4675,7 +7007,8 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         }
         96 => {
             // gettimeofday(tv, tz)
-            let us = time::unix_now().map_or(0, |s| s * 1_000_000 + (time::now_us() % 1_000_000) as i64);
+            let us =
+                time::unix_now().map_or(0, |s| s * 1_000_000 + (time::now_us() % 1_000_000) as i64);
             let mut t = [0u8; 16];
             t[..8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
             t[8..].copy_from_slice(&(us % 1_000_000).to_le_bytes());
@@ -4700,6 +7033,68 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 _ => Err(EINVAL_),
             }
         }
+        53 => {
+            // socketpair(domain, type, protocol, sv): a local stream pair, as two pipes (one
+            // each way) inside this program's family. Nothing outside the cell is reached.
+            if a != 1 {
+                return Err(EAFNOSUPPORT);
+            }
+            if b & 0xF != 1 || c != 0 {
+                return Err(-93); // EPROTONOSUPPORT: only SOCK_STREAM
+            }
+            let l = p.linux.as_mut().unwrap();
+            let mut idx = [0usize; 2];
+            for slot in idx.iter_mut() {
+                let i = match l.pipes.iter().position(|x| x.is_none()) {
+                    Some(i) => i,
+                    None if l.pipes.len() < 32 => {
+                        l.pipes.push(None);
+                        l.pipes.len() - 1
+                    }
+                    None => return Err(EMFILE),
+                };
+                l.pipes[i] = Some(Pipe {
+                    gen: 0,
+                    buf: alloc::collections::VecDeque::new(),
+                    readers: 1,
+                    writers: 1,
+                });
+                *slot = i;
+            }
+            let nb = b & 0x800 != 0;
+            let ce = b & 0x80000 != 0;
+            let x = add_file(
+                l,
+                File {
+                    nonblock: nb,
+                    cloexec: ce,
+                    ..File::plain(&[], Kind::Pair(idx[0], idx[1]))
+                },
+            );
+            let y = x.and_then(|_| {
+                add_file(
+                    l,
+                    File {
+                        nonblock: nb,
+                        cloexec: ce,
+                        ..File::plain(&[], Kind::Pair(idx[1], idx[0]))
+                    },
+                )
+            });
+            let (Ok(x), Ok(y)) = (x, y) else {
+                if let Ok(x) = x {
+                    l.files[x as usize] = None;
+                }
+                l.pipes[idx[0]] = None;
+                l.pipes[idx[1]] = None;
+                return Err(EMFILE);
+            };
+            let mut out = [0u8; 8];
+            out[..4].copy_from_slice(&(x as i32).to_le_bytes());
+            out[4..].copy_from_slice(&(y as i32).to_le_bytes());
+            copy_to_user(space, d, &out)?;
+            Ok(0)
+        }
         22 | 293 => {
             // pipe(fds) / pipe2(fds, flags): a pipe between this program's threads
             let flags = if nr == 293 { b } else { 0 };
@@ -4712,11 +7107,32 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 }
                 None => return Err(EMFILE),
             };
-            l.pipes[i] = Some(Pipe { buf: alloc::collections::VecDeque::new(), readers: 1, writers: 1 });
+            l.pipes[i] = Some(Pipe {
+                gen: 0,
+                buf: alloc::collections::VecDeque::new(),
+                readers: 1,
+                writers: 1,
+            });
             let nb = flags & 0x800 != 0;
             let ce = flags & 0x80000 != 0;
-            let r = add_file(l, File { nonblock: nb, cloexec: ce, ..File::plain(&[], Kind::PipeR(i)) });
-            let w = r.and_then(|_| add_file(l, File { nonblock: nb, cloexec: ce, ..File::plain(&[], Kind::PipeW(i)) }));
+            let r = add_file(
+                l,
+                File {
+                    nonblock: nb,
+                    cloexec: ce,
+                    ..File::plain(&[], Kind::PipeR(i))
+                },
+            );
+            let w = r.and_then(|_| {
+                add_file(
+                    l,
+                    File {
+                        nonblock: nb,
+                        cloexec: ce,
+                        ..File::plain(&[], Kind::PipeW(i))
+                    },
+                )
+            });
             let (Ok(r), Ok(w)) = (r, w) else {
                 return Err(EMFILE);
             };
@@ -4730,7 +7146,16 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             // eventfd(initval) / eventfd2(initval, flags)
             let flags = if nr == 290 { b } else { 0 };
             let l = p.linux.as_mut().unwrap();
-            add_file(l, File { count: a & 0xFFFF_FFFF, nonblock: flags & 0x800 != 0, semaphore: flags & 1 != 0, cloexec: flags & 0x80000 != 0, ..File::plain(&[], Kind::Event) })
+            add_file(
+                l,
+                File {
+                    count: a & 0xFFFF_FFFF,
+                    nonblock: flags & 0x800 != 0,
+                    semaphore: flags & 1 != 0,
+                    cloexec: flags & 0x80000 != 0,
+                    ..File::plain(&[], Kind::Event)
+                },
+            )
         }
         213 | 291 => {
             // epoll_create(size) / epoll_create1(flags)
@@ -4743,7 +7168,10 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 }
                 None => return Err(EMFILE),
             };
-            l.epolls[i] = Some(Epoll { items: Vec::new() });
+            l.epolls[i] = Some(Epoll {
+                items: Vec::new(),
+                seen: alloc::collections::BTreeMap::new(),
+            });
             add_file(l, File::plain(&[], Kind::Epoll(i)))
         }
         233 => {
@@ -4761,9 +7189,13 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 (0, 0)
             } else {
                 let ev = copy_from_user(space, d, 12)?;
-                (u32::from_le_bytes(ev[0..4].try_into().unwrap()), u64::from_le_bytes(ev[4..12].try_into().unwrap()))
+                (
+                    u32::from_le_bytes(ev[0..4].try_into().unwrap()),
+                    u64::from_le_bytes(ev[4..12].try_into().unwrap()),
+                )
             };
             let e = l.epolls[ep].as_mut().ok_or(EBADF)?;
+            e.seen.remove(&c); // added, changed or removed: the next event is new
             let at = e.items.iter().position(|&(fd, _, _)| fd == c);
             match (b, at) {
                 (1, Some(_)) => Err(EEXIST),
@@ -4790,16 +7222,30 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 return Err(EINVAL_);
             }
             let timeout_us = if nr == 441 {
-                if d == 0 { None } else { Some(until_us(space, d, false, false)?.saturating_sub(time::now_us())) }
+                if d == 0 {
+                    None
+                } else {
+                    Some(until_us(space, d, false, false)?.saturating_sub(time::now_us()))
+                }
             } else {
                 let ms = d as i32;
-                if ms < 0 { None } else { Some(ms as u64 * 1000) }
+                if ms < 0 {
+                    None
+                } else {
+                    Some(ms as u64 * 1000)
+                }
             };
             let l = p.linux.as_mut().unwrap();
             let ep = epoll_index(l, a)?;
             if cond_net(l, Cond::Epoll(a)) {
                 // Fetch the sockets' readiness from the network service first (unlocked).
-                l.later = Some(Later::EpollWait { epfd: a, out: b, max: c as usize, timeout_us, conns: sockets(l) });
+                l.later = Some(Later::EpollWait {
+                    epfd: a,
+                    out: b,
+                    max: c as usize,
+                    timeout_us,
+                    conns: sockets(l),
+                });
                 return Err(LATER);
             }
             let n = epoll_collect(l, space, ep, b, c as usize)?;
@@ -4830,12 +7276,20 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             // Another process of the family (kill(pid)): its threads get it, or, with no
             // handler and a default action that ends it, it ends now.
             if nr == 62 && target != 0 {
-                if let Some(k) = l.procs.iter().position(|i| i.pid as u64 == target && i.state == PState::Running) {
+                if let Some(k) = l
+                    .procs
+                    .iter()
+                    .position(|i| i.pid as u64 == target && i.state == PState::Running)
+                {
                     if k != l.cur {
                         if sig == 0 {
                             return Ok(0);
                         }
-                        let act = l.swaps[k].actions.get(sig as usize).copied().unwrap_or_default();
+                        let act = l.swaps[k]
+                            .actions
+                            .get(sig as usize)
+                            .copied()
+                            .unwrap_or_default();
                         if act.handler == SIG_IGN || (act.handler == 0 && !default_ends(sig)) {
                             return Ok(0);
                         }
@@ -4851,7 +7305,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     }
                 }
             }
-            let me = target == p.pid as u64 || target == l.tid as u64 || l.others.iter().any(|t| t.tid as u64 == target) || (nr == 62 && target == 0) || l.procs.get(l.cur).is_some_and(|i| i.pid as u64 == target);
+            let me = target == p.pid as u64
+                || target == l.tid as u64
+                || l.others.iter().any(|t| t.tid as u64 == target)
+                || (nr == 62 && target == 0)
+                || l.procs.get(l.cur).is_some_and(|i| i.pid as u64 == target);
             if !me {
                 return Err(-3); // ESRCH: nothing else is reachable
             }
@@ -4861,9 +7319,11 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             if sig > 64 {
                 return Err(EINVAL_);
             }
-            // To another thread of this program: pending there, delivered when it runs.
+            // To another thread of this program: pending there, delivered when it runs. (A
+            // thread is named by its thread ID; the main thread's equals the process ID, so a
+            // signal from another thread to the process ID goes to the main thread.)
             let l = p.linux.as_mut().unwrap();
-            if nr != 62 && target != l.tid as u64 && target != p.pid as u64 {
+            if nr != 62 && target != l.tid as u64 {
                 if let Some(t) = l.others.iter_mut().find(|t| t.tid as u64 == target) {
                     t.sigpending |= bit(sig);
                     return Ok(0);
@@ -4931,8 +7391,16 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                     if cur != c as u32 {
                         return Err(EAGAIN);
                     }
-                    let until = if d == 0 { 0 } else { until_us(space, d, cmd == 9, b & 256 != 0)? };
-                    p.linux.as_mut().unwrap().pending = Some(Wait::Futex { addr: a, bits, until });
+                    let until = if d == 0 {
+                        0
+                    } else {
+                        until_us(space, d, cmd == 9, b & 256 != 0)?
+                    };
+                    p.linux.as_mut().unwrap().pending = Some(Wait::Futex {
+                        addr: a,
+                        bits,
+                        until,
+                    });
                     Err(SWITCH)
                 }
                 1 | 10 => {
@@ -4945,7 +7413,8 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 3 | 4 => {
                     // requeue / cmp_requeue(addr, val = wake count, val2 = move count, addr2, val3)
                     if cmd == 4 {
-                        let cur = u32::from_le_bytes(copy_from_user(space, a, 4)?.try_into().unwrap());
+                        let cur =
+                            u32::from_le_bytes(copy_from_user(space, a, 4)?.try_into().unwrap());
                         if cur != f.r9 as u32 {
                             return Err(EAGAIN);
                         }
@@ -4984,7 +7453,9 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
         228 => {
             // clock_gettime(clock, ts)
             let ns: i64 = match a {
-                0 | 5 | 8 | 11 => time::unix_now().map_or(0, |s| s * 1_000_000_000 + (time::now_us() % 1_000_000) as i64 * 1000),
+                0 | 5 | 8 | 11 => time::unix_now().map_or(0, |s| {
+                    s * 1_000_000_000 + (time::now_us() % 1_000_000) as i64 * 1000
+                }),
                 _ => time::now_us() as i64 * 1000,
             };
             let mut t = [0u8; 16];
@@ -5027,9 +7498,23 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             let (ptr, buf, size) = if nr == 89 { (a, b, c) } else { (b, c, d) };
             let full = path_at(p, space, ptr)?;
             let link = if full == "/proc/self/exe" || full == "/proc/thread-self/exe" {
-                Some(String::from("/cell/app.elf"))
-            } else if let Some(n) = full.strip_prefix("/proc/self/fd/").or_else(|| full.strip_prefix("/proc/thread-self/fd/")) {
-                Some(n.parse::<u64>().ok().and_then(|fd| fd_link(p.linux.as_ref().unwrap(), fd)).ok_or(ENOENT)?)
+                let l = p.linux.as_ref().unwrap();
+                Some(
+                    l.procs
+                        .get(l.cur)
+                        .and_then(|i| i.exe.as_ref())
+                        .map_or_else(|| String::from("/cell/app.elf"), |e| e.1.clone()),
+                )
+            } else if let Some(n) = full
+                .strip_prefix("/proc/self/fd/")
+                .or_else(|| full.strip_prefix("/proc/thread-self/fd/"))
+            {
+                Some(
+                    n.parse::<u64>()
+                        .ok()
+                        .and_then(|fd| fd_link(p.linux.as_ref().unwrap(), fd))
+                        .ok_or(ENOENT)?,
+                )
             } else {
                 None
             };
@@ -5043,8 +7528,74 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
             }
             Err(ENOENT)
         }
-        86 | 265 => Err(EPERM_), // link, linkat: the NOVA store has no hard links
-        334 => Err(ENOSYS_),    // rseq: optional (glibc carries on without it)
+        86 | 265 => {
+            // link(old, new) / linkat(_, old, _, new, flags): within the private folder only
+            let (o, n) = if nr == 86 { (a, b) } else { (b, d) };
+            match (home_path(p, space, o)?, home_path(p, space, n)?) {
+                (Some(x), Some(y)) if !x.is_empty() && !y.is_empty() => {
+                    p.linux.as_mut().unwrap().later = Some(Later::Link { from: x, to: y });
+                    Err(LATER)
+                }
+                (_, Some(_)) | (Some(_), _) => Err(-18), // EXDEV: across places
+                _ => Err(EPERM_),
+            }
+        }
+        26 => {
+            // msync(addr, len, flags): NOVA has no shared file mappings, so nothing to write
+            // back; the checks are Linux's.
+            if a % PAGE != 0 || c & !7 != 0 || c & 5 == 5 {
+                return Err(EINVAL_);
+            }
+            Ok(0)
+        }
+        280 => {
+            // utimensat(dirfd, path, times, flags): modification times in the private folder
+            const UTIME_NOW: i64 = 0x3fff_ffff;
+            const UTIME_OMIT: i64 = 0x3fff_fffe;
+            let t = if c == 0 {
+                None
+            } else {
+                let raw = copy_from_user(space, c, 32)?;
+                let sec = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+                let nsec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+                match nsec {
+                    UTIME_OMIT => return Ok(0),
+                    UTIME_NOW => None,
+                    0..=999_999_999 => Some(sec.saturating_mul(1_000_000_000).saturating_add(nsec)),
+                    _ => return Err(EINVAL_),
+                }
+            };
+            let t = t.unwrap_or_else(now_ns);
+            if b == 0 {
+                // futimens(fd, times)
+                let l = p.linux.as_ref().unwrap();
+                let f = file_of(l, a).ok_or(EBADF)?;
+                return match f.home_key() {
+                    Some(key) if f.kind == Kind::Home => {
+                        p.linux.as_mut().unwrap().later = Some(Later::Touch { key, t });
+                        Err(LATER)
+                    }
+                    _ => Ok(0),
+                };
+            }
+            let full = path_at(p, space, b)?;
+            if is_tmp(&full) {
+                let l = p.linux.as_ref().unwrap();
+                return if full == "/tmp" || l.tmp.contains_key(&full) {
+                    Ok(0)
+                } else {
+                    Err(ENOENT)
+                };
+            }
+            match home_path(p, space, b)? {
+                Some(k) => {
+                    p.linux.as_mut().unwrap().later = Some(Later::Touch { key: k, t });
+                    Err(LATER)
+                }
+                None => Err(EROFS),
+            }
+        }
+        334 => Err(ENOSYS_), // rseq: optional (glibc carries on without it)
         302 => {
             // prlimit64(pid, resource, new, old): report the stack size, accept nothing new
             if d != 0 {

@@ -1329,6 +1329,19 @@ fn run_deferred(list: Vec<Deferred>) {
             }
             Deferred::DeviceJob { window, job } => {
                 let r = match job.as_str() {
+                    j if j.starts_with("shell:") => Ok(crate::shell::job_lines(&j[6..])
+                        .into_iter()
+                        .map(|l| {
+                            let tag = match l.tone {
+                                crate::shell::Tone::Ok => "ok",
+                                crate::shell::Tone::Err => "err",
+                                crate::shell::Tone::Accent => "accent",
+                                _ => "",
+                            };
+                            alloc::format!("{}\t{}", tag, l.text)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")),
                     "attack" => crate::devices::dma_attack().map(|a| {
                         if a.leaked {
                             alloc::format!("LEAKED: the device read the kernel's secret ({})", a.driver_said.split("got: ").nth(1).unwrap_or(""))

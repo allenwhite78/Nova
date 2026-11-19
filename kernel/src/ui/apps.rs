@@ -87,6 +87,7 @@ pub struct Terminal {
     hist_pos: usize,
     pending: Option<(String, u64)>,
     pending_actions: Vec<Action>,
+    job: Option<String>,
     scroll: usize,
     tz_min: i32,
     only_input_changed: bool,
@@ -104,6 +105,7 @@ impl Terminal {
             hist_pos: 0,
             pending: None,
             pending_actions: Vec::new(),
+            job: None,
             scroll: 0,
             tz_min: 0,
             only_input_changed: false,
@@ -142,6 +144,7 @@ impl Terminal {
         }
         out.extend(o.actions);
         self.pending = task_req;
+        self.job = o.job;
     }
 }
 
@@ -218,6 +221,24 @@ impl App for Terminal {
     }
     fn take_task(&mut self) -> Option<(String, u64)> {
         self.pending.take()
+    }
+    fn take_device_job(&mut self) -> Option<String> {
+        self.job.take().map(|j| format!("shell:{}", j))
+    }
+    fn device_job_done(&mut self, r: Result<String, String>) {
+        let text = match r {
+            Ok(t) | Err(t) => t,
+        };
+        for l in text.lines() {
+            let (tone, t) = match l.split_once('\t') {
+                Some(("ok", t)) => (Tone::Ok, t),
+                Some(("err", t)) => (Tone::Err, t),
+                Some(("accent", t)) => (Tone::Accent, t),
+                Some((_, t)) => (Tone::Normal, t),
+                None => (Tone::Normal, l),
+            };
+            self.push(tone, String::from(t));
+        }
     }
     fn take_actions(&mut self) -> Vec<Action> {
         core::mem::take(&mut self.pending_actions)

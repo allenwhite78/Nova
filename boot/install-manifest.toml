@@ -1,0 +1,8 @@
+# The installer's image (ADR-0027): NOVA's boot partition as a FAT file system (Limine, the
+# kernel and the signed cells of this build), made by `make iso` and signed like every cell,
+# so the installer only ever writes signed bytes. A library cell: nothing runs from it.
+name = "install"
+title = "NOVA installer image"
+version = "build"
+kind = "library"
+capabilities = []

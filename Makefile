@@ -120,6 +120,20 @@ iso: kernel cells $(LIMINE)/limine
 	cp boot/limine.conf $(LIMINE)/limine-bios.sys $(LIMINE)/limine-bios-cd.bin \
 	   $(LIMINE)/limine-uefi-cd.bin $(BUILD)/iso_root/boot/limine/
 	cp $(LIMINE)/BOOTX64.EFI $(BUILD)/iso_root/EFI/BOOT/
+	# The installer's image (ADR-0027): NOVA's own boot partition (FAT32: Limine, this
+	# kernel and these cells), signed as the `install` cell and carried on the ISO.
+	rm -rf $(BUILD)/esp.img $(BUILD)/stage/install && mkdir -p $(BUILD)/stage/install
+	kib=$$(( ( $$(du -sk $(BUILD)/iso_root | cut -f1) * 11 / 10 + 16384 ) )); [ $$kib -ge 65536 ] || kib=65536; \
+	  mkfs.fat -C -F 32 -n NOVABOOT $(BUILD)/esp.img $$kib >/dev/null
+	MTOOLS_SKIP_CHECK=1 mmd -i $(BUILD)/esp.img ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+	MTOOLS_SKIP_CHECK=1 mcopy -i $(BUILD)/esp.img $(LIMINE)/BOOTX64.EFI ::/EFI/BOOT/
+	MTOOLS_SKIP_CHECK=1 mcopy -i $(BUILD)/esp.img boot/limine.conf ::/boot/limine/
+	MTOOLS_SKIP_CHECK=1 mcopy -i $(BUILD)/esp.img $(BUILD)/iso_root/boot/nova-kernel $(BUILD)/iso_root/boot/*.cell ::/boot/
+	cp boot/install-manifest.toml $(BUILD)/stage/install/manifest.toml
+	cp $(BUILD)/esp.img $(BUILD)/stage/install/esp.img
+	$(NOVACELL) pack $(BUILD)/stage/install $(BUILD)/cells/install.cell $(SECRET)
+	cp $(BUILD)/cells/install.cell $(BUILD)/iso_root/boot/
+	sed 's|^    module_path: boot():/boot/hello.cell|    module_path: boot():/boot/install.cell\n    module_string: install\n&|' boot/limine.conf > $(BUILD)/iso_root/boot/limine/limine.conf
 	xorriso -as mkisofs -quiet -R -r -J -b boot/limine/limine-bios-cd.bin \
 		-no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
 		-apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \

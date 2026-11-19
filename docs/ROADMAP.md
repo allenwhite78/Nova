@@ -93,6 +93,15 @@ IPv4 TCP sockets for Linux programs, limited to the hosts and ports in their sig
 ## ✅ The Linux runtime for Claude Code, N3 + C1 runtime (ADR-0022, complete)
 OpenSSL (libssl, libcrypto) and the public Mozilla CA roots in the signed runtime cell (verified Mozilla-only) · HTTPS with certificate and name checks in Linux apps · Ubuntu's sha256sum, md5sum, sort and openssl · pipes, eventfd, epoll, restartable blocking calls · demand-paged memory, PROT_NONE · signals to itself · statx and folder stats · Linux images up to 192 MiB · **Node.js 22 runs unmodified (`--jitless`)**: event loop, thread pool, zlib, crypto, HTTPS · `build/nova-big.iso` · 282-check acceptance test.
 
+## ✅ Claude Code in a cell (ADR-0025, complete)
+The real Claude Code 2.1.326 (Bun, JavaScriptCore with its JIT off), unmodified, downloaded on the build machine and never published · its API key typed into NOVA's own prompt, kept for that cell only (`secret`), never in the log or audit trail · first-start settings (`home_seed`) · it starts, draws its screens, talks to the API and runs commands in bash (GNU bash 5.2 in the runtime) · found and fixed on the way: `madvise` zeroing pages of a program's own file, 32-bit descriptor arguments, real folders and times in the private folder, shared open files, socketpair, each process's own `/proc/self/exe`, a child's death by SIGPIPE ending its family, a kernel fault reading an `execve` path · acceptance checks against a fake API (`tools/fakeapi.py`).
+
+## ✅ NOVA on its own disk (ADR-0027, complete)
+`install-plan` / `install`: NOVA's own EFI System partition (the signed `install` cell's FAT32 image: Limine, kernel, cells) and its store, in unallocated space only, written and read back · starts from the disk with no CD · every other partition on a shared disk byte-for-byte unchanged.
+
+## ✅ Network settings (ADR-0026, complete)
+DHCP or a static address, router and name server, set by the owner in NOVA's Terminal (`network`) or by an agent (`net-set`), checked by the kernel and the network service, applied first and kept on the store, applied again at boot and after a service restart · eight refused settings and a negative control.
+
 ## ✅ A terminal for Linux programs (ADR-0024, complete)
 A terminal emulator identical to pyte on vim, nano, less, BusyBox, top and Python, fuzzed · Linux's line discipline (line editing, raw mode, VMIN/VTIME, echo, ^C/^\\ to the foreground group, ONLCR, window size, SIGWINCH) · process groups, sessions and job control · real `poll` and `select` · terminal sessions in 20 ms turns, parked while they wait · TIOCSTI refused, escape-sequence bombs absorbed, a spinning program can't freeze the desktop (negative control) · an interactive shell (`sh`: BusyBox ash, history, vi) · `/`, `/bin`, `/cell`, `/dev` listable · the terminal font with braille and symbols · 307-check acceptance test.
 
@@ -113,9 +122,9 @@ In this order (ADR-0022):
 1. ✅ Signals (handlers, masks, SIGPIPE, alternate stacks, thread-directed, sigreturn checked).
 2. ✅ Processes within an app's family: `fork` (copy-on-write), `vfork`/`posix_spawn`, `exec` of its own signed programs, `wait4`, SIGCHLD, `dup2`. ✅ A shell and tools (BusyBox: `/bin/sh` and 272 commands), real copy-on-write fork, a private `/tmp`, working directories.
 3. ✅ A terminal window for Linux programs (ADR-0024): keys, line and raw modes, window size and SIGWINCH, ^C to the foreground group, an xterm-compatible screen, sessions that share the CPU with the desktop; BusyBox's interactive shell and vi.
-4. Claude Code itself in a cell; the API key entered at a NOVA prompt and kept only in Claude's cell.
+4. ✅ Claude Code itself in a cell; the API key entered at a NOVA prompt and kept only in Claude's cell (ADR-0025). ✅ Network settings: DHCP or static (ADR-0026).
 5. NOVA's source as Claude's workspace; real git inside NOVA pushing to the NOVA repository under the same append-only rules.
-6. NOVA installed on its own disk (its own boot partition).
+6. ✅ NOVA installed on its own disk (its own boot partition), and started from it (ADR-0027).
 7. **Versions and rollback at boot**: each installed build is a version, recorded in the NOVA repository; the boot menu lists previous versions to choose from; a new version boots on trial and falls back by itself if its self-tests fail.
 8. Updates built by Claude, installed only after the owner types the confirmation code on NOVA's own keyboard.
 9. Building NOVA inside NOVA (cargo/rustc).

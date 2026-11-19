@@ -12,10 +12,12 @@
 //!   op 4 recv   — ARG0: id, ARG1: max → COUNT bytes in data
 //!   op 5 close  — ARG0: id
 //!   op 6 state  — ARG0: id
+//!   op 7 config — data: "dhcp", or "static <a.b.c.d>/<prefix> <gateway> <dns>" (the owner's
+//!                 settings, ADR-0026); a malformed one is refused (STATUS 3) and changes nothing
 //!   op 9 crash  (tests only)
 //!
 //! After every op: STATE = the connection's state, NEXT_POLL = microseconds until the stack
-//! needs time again, and the address the network gave us (DHCP).
+//! needs time again, the address in use (DHCP's or the owner's), its prefix and the mode.
 //! Start-up input: PCI configuration space (256 bytes).
 
 #![no_std]
@@ -56,6 +58,8 @@ const MB_RXF: u64 = 88;
 const MB_TXF: u64 = 96;
 const MB_NEXT_POLL: u64 = 104;
 const MB_IRQS: u64 = 112;
+const MB_PREFIX: u64 = 120;
+const MB_MODE: u64 = 124; // 0 DHCP, 1 static
 const READY: u32 = 0x4E4E_4554; // "NNET"
 const DATA_PAGES: u64 = 16;
 const DATA_BYTES: usize = DATA_PAGES as usize * 4096;
@@ -311,21 +315,83 @@ struct Net<'a> {
     nic: Nic,
     iface: Interface,
     sockets: SocketSet<'a>,
-    dhcp: SocketHandle,
+    /// The DHCP client, while the address comes from the network (None: static).
+    dhcp: Option<SocketHandle>,
     dns: Option<SocketHandle>,
     conns: Vec<Option<Conn>>,
     next_port: u16,
     ip: [u8; 4],
     gw: [u8; 4],
     dns_ip: [u8; 4],
+    prefix: u8,
+}
+
+/// The owner's static settings, parsed as hostile text: "static a.b.c.d/p gw dns".
+/// The address must be a usable host address, the gateway inside its network.
+fn parse_static(t: &str) -> Option<(Ipv4Address, u8, Ipv4Address, Ipv4Address)> {
+    let mut it = t.split_ascii_whitespace();
+    if it.next()? != "static" {
+        return None;
+    }
+    let (a, p) = it.next()?.split_once('/')?;
+    let (addr, prefix) = (dotted(a)?, p.parse::<u8>().ok().filter(|p| (1..=30).contains(p))?);
+    let (gw, dns) = (dotted(it.next()?)?, dotted(it.next()?)?);
+    if it.next().is_some() {
+        return None;
+    }
+    let mask = u32::MAX << (32 - prefix as u32);
+    let (ai, gi) = (u32::from_be_bytes(addr.octets()), u32::from_be_bytes(gw.octets()));
+    let host = ai & !mask;
+    let usable = |x: u32| x != 0 && x >> 24 != 127 && x >> 28 < 14; // not 0/8, loopback, multicast or reserved
+    if host == 0 || host == !mask || !usable(ai) || (gi & mask) != (ai & mask) || gi == ai || gi & !mask == 0 || gi & !mask == !mask || !usable(u32::from_be_bytes(dns.octets())) {
+        return None;
+    }
+    Some((addr, prefix, gw, dns))
 }
 
 impl<'a> Net<'a> {
+    fn set_dns(&mut self, d: Ipv4Address) {
+        if let Some(h) = self.dns.take() {
+            self.sockets.remove(h);
+        }
+        self.dns_ip = d.octets();
+        let servers = [IpAddress::Ipv4(d)];
+        self.dns = Some(self.sockets.add(dns::Socket::new(&servers, vec![None, None, None, None])));
+    }
+
+    /// Apply the owner's settings: DHCP, or a static address. Open connections stay (they
+    /// fail if the address changed, as they would on any system).
+    fn configure(&mut self, t: &str) -> bool {
+        if t == "dhcp" {
+            if self.dhcp.is_none() {
+                self.iface.update_ip_addrs(|a| a.clear());
+                self.iface.routes_mut().remove_default_ipv4_route();
+                (self.ip, self.gw, self.prefix) = ([0; 4], [0; 4], 0);
+                self.dhcp = Some(self.sockets.add(dhcpv4::Socket::new()));
+            }
+            return true;
+        }
+        let Some((addr, prefix, gw, d)) = parse_static(t) else { return false };
+        if let Some(h) = self.dhcp.take() {
+            self.sockets.remove(h);
+        }
+        self.iface.update_ip_addrs(|a| {
+            a.clear();
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(addr), prefix));
+        });
+        self.iface.routes_mut().remove_default_ipv4_route();
+        let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+        (self.ip, self.gw, self.prefix) = (addr.octets(), gw.octets(), prefix);
+        self.set_dns(d);
+        true
+    }
+
     fn poll(&mut self) {
         for _ in 0..64 {
             let _ = self.iface.poll(now(), &mut self.nic, &mut self.sockets);
-            // DHCP: take the address, router and name server the network offers.
-            let ev = self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll();
+            // DHCP (unless the owner set a static address): take the address, router and
+            // name server the network offers.
+            let ev = self.dhcp.and_then(|h| self.sockets.get_mut::<dhcpv4::Socket>(h).poll());
             match ev {
                 Some(dhcpv4::Event::Configured(cfg)) => {
                     self.iface.update_ip_addrs(|a| {
@@ -333,15 +399,13 @@ impl<'a> Net<'a> {
                         let _ = a.push(IpCidr::Ipv4(cfg.address));
                     });
                     self.ip = cfg.address.address().octets();
+                    self.prefix = cfg.address.prefix_len();
                     if let Some(gw) = cfg.router {
                         let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
                         self.gw = gw.octets();
                     }
                     if let Some(d) = cfg.dns_servers.first() {
-                        self.dns_ip = d.octets();
-                        let servers = [IpAddress::Ipv4(*d)];
-                        let s = dns::Socket::new(&servers, vec![None, None, None, None]);
-                        self.dns = Some(self.sockets.add(s));
+                        self.set_dns(*d);
                     }
                 }
                 Some(dhcpv4::Event::Deconfigured) => {
@@ -524,13 +588,14 @@ pub extern "C" fn _start(_arg: u64, input: u64, len: u64) -> ! {
         nic,
         iface,
         sockets,
-        dhcp,
+        dhcp: Some(dhcp),
         dns: None,
         conns: Vec::new(),
         next_port: 49152 + (u16::from_le_bytes([seed[0], seed[1]]) % 10000),
         ip: [0; 4],
         gw: [0; 4],
         dns_ip: [0; 4],
+        prefix: 0,
     };
 
     let mb = dma(1);
@@ -603,6 +668,12 @@ pub extern "C" fn _start(_arg: u64, input: u64, len: u64) -> ! {
                 };
                 w(mb + MB_RESULT, bits);
             }
+            7 => {
+                let t = core::str::from_utf8(&buf[..count.min(128)]).unwrap_or("");
+                if !net.configure(t.trim()) {
+                    st = 3;
+                }
+            }
             9 => unsafe {
                 core::ptr::write_volatile(8 as *mut u64, 0xDEAD);
             },
@@ -618,6 +689,8 @@ pub extern "C" fn _start(_arg: u64, input: u64, len: u64) -> ! {
         w(mb + MB_RXF, net.nic.rx_frames);
         w(mb + MB_TXF, net.nic.tx_frames);
         w(mb + MB_IRQS, irqs);
+        w(mb + MB_PREFIX, net.prefix as u32);
+        w(mb + MB_MODE, net.dhcp.is_none() as u32);
         w(mb + MB_STATUS, st);
     }
 }

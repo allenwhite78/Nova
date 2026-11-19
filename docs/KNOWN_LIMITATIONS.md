@@ -2,6 +2,17 @@
 
 An honest list of what NOVA does **not** do yet. Security gaps are detailed in [SECURITY.md](SECURITY.md#known-gaps-honest-list).
 
+## Installing (ADR-0027)
+- One installed build, no versions or rollback yet (step 7). No UEFI boot entry is written (a disk of its own boots through the fallback path); UEFI only.
+- A NOVA started from its disk can't install again (it carries no installer image); the image holds the standard cells, not Claude Code.
+
+## Claude Code (ADR-0025)
+- Claude Code is downloaded on the build machine (`make claude-code`) and included only in that machine's `nova-claude.iso`; it is never committed or published.
+- Slow under emulation (TCG) with its JIT off: minutes to start and seconds per screen; usable on KVM.
+- Its sandbox is NOVA's cell; Claude Code's own sandboxing (bubblewrap) isn't there. No git yet (step 5), no inotify (it polls).
+- In an app's private folder, modification times last until NOVA restarts, and `link` makes a copy.
+- To change the API key: `forget-secret claude` in NOVA's Terminal, then open Claude Code again.
+
 ## The NOVA repository (ADR-0023)
 - Commits record a folder of an app's home folder; files up to 4 MiB each, 2,000 per commit, no file modes other than ordinary files (no executables, symlinks or submodules), no merges (each branch is a single line of history).
 - Nothing prunes history; nothing deletes a branch (by design: that would need the owner, and there is no owner command for it yet).
@@ -9,6 +20,7 @@ An honest list of what NOVA does **not** do yet. Security gaps are detailed in [
 
 ## Network (ADR-0022)
 - Only virtio network cards (QEMU, cloud VMs); no Intel/Realtek/Wi-Fi drivers yet. IPv4 only; one card.
+- Network settings (ADR-0026): DHCP or one static address, router and name server, typed in NOVA's Terminal (`network static …`); no settings panel with fields yet, one name server.
 - Only Linux apps use the network, and only to the hosts and ports their manifest names (`net = "host:port ..."`). Native and WebAssembly apps have no network API yet.
 - No TLS anywhere yet (it will run inside the apps that need it); `net-fetch` is plain HTTP/1.0.
 - Connections don't survive a restart of the network service (they report "lost").

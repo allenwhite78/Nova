@@ -20,7 +20,7 @@ pub type Guid = [u8; 16];
 
 /// NOVA's partition type: "NOVASTOR" in the GUID.
 pub const NOVA_TYPE: Guid = guid(0x4e4f5641, 0x5354, 0x4f52, [0x80, 0x00, 0x4e, 0x4f, 0x56, 0x41, 0x00, 0x01]);
-const ESP: Guid = guid(0xC12A7328, 0xF81F, 0x11D2, [0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B]);
+pub const ESP: Guid = guid(0xC12A7328, 0xF81F, 0x11D2, [0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B]);
 const MS_BASIC: Guid = guid(0xEBD0A0A2, 0xB9E5, 0x4433, [0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]);
 const MS_RESERVED: Guid = guid(0xE3C9E316, 0x0B5C, 0x4DB8, [0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE]);
 const MS_RECOVERY: Guid = guid(0xDE94BBA4, 0x06D1, 0x4D40, [0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC]);
@@ -415,6 +415,12 @@ fn header_bytes(t: &Table, my: u64, alt: u64, entries_lba: u64, entries_crc: u32
 /// Add a NOVA partition covering `ext` (which must be unallocated). Writes, in order: the
 /// backup entries and header, then the primary entries and header, then re-reads to check.
 pub fn add_nova_partition(dev: &mut BlockDev, expect_fp: u32, ext: Extent, unique: Guid) -> Result<Partition, String> {
+    add_partition(dev, expect_fp, ext, unique, NOVA_TYPE, "NOVA")
+}
+
+/// The same for any partition type NOVA adds: its own store, or its own boot partition
+/// (an EFI System partition, ADR-0027). Same two guards, same order of writes.
+pub fn add_partition(dev: &mut BlockDev, expect_fp: u32, ext: Extent, unique: Guid, kind: Guid, name: &str) -> Result<Partition, String> {
     let t = read(dev).map_err(|e| format!("{:?}", e))?;
     if fingerprint(&t) != expect_fp {
         return Err("the partition table changed since the plan was made; plan again".into());
@@ -438,12 +444,12 @@ pub fn add_nova_partition(dev: &mut BlockDev, expect_fp: u32, ext: Extent, uniqu
         .ok_or("no free partition entry")?;
     let mut entries = t.raw_entries.clone();
     let e = &mut entries[slot * t.entry_size as usize..(slot + 1) * t.entry_size as usize];
-    e[0..16].copy_from_slice(&NOVA_TYPE);
+    e[0..16].copy_from_slice(&kind);
     e[16..32].copy_from_slice(&unique);
     put(e, 32, ext.first, 8);
     put(e, 40, ext.last, 8);
     put(e, 48, 0, 8);
-    for (k, ch) in "NOVA".encode_utf16().enumerate() {
+    for (k, ch) in name.encode_utf16().take(36).enumerate() {
         put(e, 56 + 2 * k, ch as u64, 2);
     }
     let crc = crc32(&entries);

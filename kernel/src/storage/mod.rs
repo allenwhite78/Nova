@@ -298,6 +298,116 @@ pub fn create(p: &Plan) -> Result<String, String> {
     Ok(msg)
 }
 
+// ---- installing NOVA on a disk (ADR-0027) -------------------------------------------------
+
+/// The boot partition image the installer writes: a FAT file system holding Limine, the
+/// kernel and the signed cells, built with the ISO and carried as the signed `install` cell.
+pub fn install_image() -> Option<&'static [u8]> {
+    let img = crate::cells::read("install/esp.img")?;
+    // A FAT boot sector, whole sectors, at least 32 MiB (FAT32's minimum).
+    (img.len() % 512 == 0 && img.len() >= 32 << 20 && img.get(510..512) == Some(&[0x55, 0xAA][..]) && img.get(82..87) == Some(&b"FAT32"[..])).then_some(img)
+}
+
+pub struct InstallPlan {
+    pub disk: usize,
+    pub fingerprint: u32,
+    pub boot: Extent,
+    pub store: Extent,
+    pub blank: bool,
+}
+
+/// What installing on `disk` would do: a boot partition sized for the image, then NOVA's
+/// store, both in unallocated space (or on a blank disk). Nothing is written.
+pub fn install_plan(disk: usize, store_mib: Option<u64>) -> Result<InstallPlan, String> {
+    let img = install_image().ok_or("this NOVA has no installer image (it was started from its own disk; start it from the USB stick or ISO to install)")?;
+    let boot_sectors = (img.len() as u64 / 512).div_ceil(2048) * 2048;
+    let st = STATE.lock();
+    let d = st.disks.get(disk).ok_or("no such disk")?;
+    if d.dev.usb_port().is_some() {
+        return Err(String::from("NOVA installs on internal disks"));
+    }
+    if d.dev.read_only {
+        return Err("this disk is read-only".into());
+    }
+    if d.table.parts.iter().any(|p| p.type_guid == gpt::NOVA_TYPE) {
+        return Err("this disk already has a NOVA partition".into());
+    }
+    let (fp, free, blank) = if d.table.scheme == "none" && d.table.problems.is_empty() {
+        let last = (d.table.sectors - 34) / 2048 * 2048 - 1;
+        (0, Extent { first: 2048, last }, true)
+    } else if d.table.scheme == "gpt" && d.table.problems.is_empty() {
+        let f = gpt::free_extents(&d.table).into_iter().max_by_key(|f| f.last - f.first).ok_or("there is no unallocated space on this disk")?;
+        (gpt::fingerprint(&d.table), f, false)
+    } else if d.table.scheme != "gpt" {
+        return Err(format!("NOVA only adds partitions to GPT disks (this one is {})", d.table.scheme));
+    } else {
+        return Err(format!("the partition table has problems, so NOVA won't change it: {}", d.table.problems.join("; ")));
+    };
+    let first = free.first.div_ceil(2048) * 2048;
+    let boot = Extent { first, last: first + boot_sectors - 1 };
+    let store_first = boot.last + 1;
+    let store_last = match store_mib {
+        Some(m) => (store_first + m * 2048 - 1).min(free.last),
+        None => free.last,
+    };
+    if boot.last >= free.last || store_last < store_first || store_last - store_first + 1 < 16 * 2048 {
+        return Err(format!("not enough unallocated space: NOVA needs {} for booting plus 16 MiB for its store", size(boot_sectors)));
+    }
+    Ok(InstallPlan { disk, fingerprint: fp, boot, store: Extent { first: store_first, last: store_last }, blank })
+}
+
+/// Carry out an install plan: (a table on a blank disk,) NOVA's boot partition with the image
+/// written and read back, then NOVA's store. Only unallocated space is ever written.
+pub fn install(p: &InstallPlan) -> Result<String, String> {
+    let img = install_image().ok_or("no installer image")?;
+    let mut u = [0u8; 16];
+    crate::random::fill(&mut u);
+    u[6] = (u[6] & 0x0F) | 0x40;
+    u[8] = (u[8] & 0x3F) | 0x80;
+    let fp_after = {
+        let mut st = STATE.lock();
+        let d = st.disks.get_mut(p.disk).ok_or("no such disk")?;
+        if d.dev.usb_port().is_some() || d.dev.gone || d.dev.read_only {
+            return Err(String::from("NOVA installs on internal disks"));
+        }
+        let mut fp = p.fingerprint;
+        if p.blank {
+            let mut g = [0u8; 16];
+            crate::random::fill(&mut g);
+            gpt::create_table(&mut d.dev, g)?;
+            fp = gpt::fingerprint(&gpt::read(&mut d.dev).map_err(|e| format!("{:?}", e))?);
+        }
+        let part = gpt::add_partition(&mut d.dev, fp, p.boot, u, gpt::ESP, "NOVA boot")?;
+        if part.first != p.boot.first || part.sectors() * 512 < img.len() as u64 {
+            return Err("the boot partition came out different from the plan".into());
+        }
+        // The image, then the rest of the partition zeroed (no stale data in NOVA's space).
+        const CHUNK: usize = 256 * 512;
+        let mut off = 0usize;
+        while off < img.len() {
+            let n = CHUNK.min(img.len() - off);
+            d.dev.write(part.first + (off / 512) as u64, &img[off..off + n]).map_err(|e| format!("write failed: {:?}", e))?;
+            off += n;
+        }
+        // Read back and compare: a boot partition that doesn't match is worse than none.
+        let mut buf = alloc::vec![0u8; CHUNK];
+        let mut off = 0usize;
+        while off < img.len() {
+            let n = CHUNK.min(img.len() - off);
+            d.dev.read(part.first + (off / 512) as u64, &mut buf[..n]).map_err(|e| format!("read back failed: {:?}", e))?;
+            if buf[..n] != img[off..off + n] {
+                return Err(format!("the boot partition does not read back as written (at byte {})", off));
+            }
+            off += n;
+        }
+        d.table = gpt::read(&mut d.dev).map_err(|e| format!("{:?}", e))?;
+        crate::klog!("storage: installed NOVA's boot partition {} on {} ({})", part.index + 1, d.name, size(part.sectors()));
+        gpt::fingerprint(&d.table)
+    };
+    let store = create(&Plan { disk: p.disk, fingerprint: fp_after, extent: p.store, blank: false })?;
+    Ok(format!("NOVA boot partition ({}) and {}", size(p.boot.last - p.boot.first + 1), store))
+}
+
 // ---- the store, for the rest of NOVA ------------------------------------------------------
 
 pub struct StoreInfo {

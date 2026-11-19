@@ -77,13 +77,40 @@ pub struct TermApp {
     last_cursor_row: usize,
     drawn_size: (usize, usize),
     starting: bool,
+    /// NOVA asking the owner for the secret the app's manifest declares (ADR-0025), before
+    /// the program starts. Drawn by NOVA, outside the program's screen.
+    prompt: Option<SecretPrompt>,
+}
+
+struct SecretPrompt {
+    var: String,
+    input: String,
+    error: Option<&'static str>,
+}
+
+impl SecretPrompt {
+    fn wipe(&mut self) {
+        wipe(&mut self.input);
+    }
+}
+
+/// Overwrite a string's bytes before its memory goes back to the heap.
+fn wipe(s: &mut String) {
+    let n = s.len();
+    s.clear();
+    for _ in 0..n {
+        s.push('\0');
+    }
+    s.clear();
 }
 
 impl TermApp {
     /// The window opens at once; the program starts on its first tick, once the window has
     /// been laid out, so it sees its real size from the start.
     pub fn start(name: &str) -> Self {
-        let title = task::app_manifest(name).map(|(t, _)| t).unwrap_or_else(|| String::from(name));
+        let title = task::app_manifest(name)
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| String::from(name));
         TermApp {
             pid: None,
             name: String::from(name),
@@ -98,12 +125,72 @@ impl TermApp {
             last_cursor_row: 0,
             drawn_size: (0, 0),
             starting: true,
+            prompt: None,
         }
     }
 
     fn launch(&mut self) {
         self.starting = false;
-        match task::spawn_terminal(&self.name, self.vt.cols as u16, self.vt.rows as u16) {
+        // A manifest that declares a secret gets it from the owner, never from the program.
+        let secret = match task::manifest_secret(&self.name) {
+            None => None,
+            Some(var) => match task::secret_get(&self.name) {
+                Some(v) => Some(v),
+                None => {
+                    self.prompt = Some(SecretPrompt {
+                        var,
+                        input: String::new(),
+                        error: None,
+                    });
+                    return;
+                }
+            },
+        };
+        self.start_program(secret.as_deref());
+    }
+
+    /// A key while NOVA asks for the secret. Enter keeps it and starts the program.
+    fn prompt_key(&mut self, k: &Key, ctrl: bool) {
+        let Some(pr) = self.prompt.as_mut() else {
+            return;
+        };
+        pr.error = None;
+        match k {
+            Key::Char(c) if !ctrl && (' '..='~').contains(c) => {
+                if pr.input.len() < task::SECRET_MAX {
+                    pr.input.push(*c);
+                }
+            }
+            Key::Backspace => {
+                pr.input.pop();
+            }
+            Key::Char('u') if ctrl => pr.wipe(),
+            Key::Esc => {
+                pr.wipe();
+                self.prompt = None;
+                self.ended = Some(format!(
+                    "{} did not start: no {} was given.",
+                    self.title, "key"
+                ));
+            }
+            Key::Enter => {
+                let mut value = String::from(pr.input.trim());
+                match task::secret_set(&self.name, &value) {
+                    Ok(()) => {
+                        pr.wipe();
+                        self.prompt = None;
+                        self.start_program(Some(&value));
+                    }
+                    Err(e) => pr.error = Some(e),
+                }
+                wipe(&mut value);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_program(&mut self, secret: Option<&str>) {
+        match task::spawn_terminal(&self.name, self.vt.cols as u16, self.vt.rows as u16, secret) {
             Ok((pid, state)) => {
                 self.pid = Some(pid);
                 self.turns = 1;
@@ -144,7 +231,9 @@ impl TermApp {
     fn run(&mut self) -> bool {
         let Some(pid) = self.pid else { return false };
         let before = self.pump();
-        let Some(state) = task::term_turn(pid) else { return before };
+        let Some(state) = task::term_turn(pid) else {
+            return before;
+        };
         self.turns += 1;
         let printed = self.pump();
         let ended = matches!(state, task::State::Ended(_));
@@ -177,17 +266,99 @@ impl TermApp {
         let off = self.view_off.min(hist);
         if y < off {
             let line = self.vt.scrollback_line(hist - off + y).unwrap_or(&[]);
-            (0..self.vt.cols).map(|x| line.get(x).copied().unwrap_or(Cell::BLANK)).collect()
+            (0..self.vt.cols)
+                .map(|x| line.get(x).copied().unwrap_or(Cell::BLANK))
+                .collect()
         } else {
-            (0..self.vt.cols).map(|x| self.vt.cell(x, y - off)).collect()
+            (0..self.vt.cols)
+                .map(|x| self.vt.cell(x, y - off))
+                .collect()
         }
     }
+}
+
+/// NOVA's own prompt for an app's secret: drawn in the system's colours, never by the app.
+fn render_prompt(c: &mut Canvas, env: &Env, title: &str, pr: &SecretPrompt) {
+    let th = &env.th;
+    c.fill(Rect::new(0, 0, c.w, c.h), th.surface, 255);
+    let w = (c.w - 4 * PAD).min(560);
+    let x = (c.w - w) / 2;
+    let mut y = (c.h / 2 - 110).max(PAD);
+    let card = Rect::new(x, y, w, 220);
+    c.rrect(card, 12, th.surface_alt, 255);
+    c.rrect_outline(card, 12, env.accent, 255);
+    y += 30;
+    c.text_fit(
+        &UI_SMALL,
+        x + 20,
+        y,
+        "NOVA · a secret for an app",
+        env.accent,
+        w - 40,
+    );
+    y += 26;
+    c.text_fit(
+        &crate::gfx::UI,
+        x + 20,
+        y,
+        &format!("{} needs {}", title, pr.var),
+        th.text,
+        w - 40,
+    );
+    y += 24;
+    c.text_fit(
+        &UI_SMALL,
+        x + 20,
+        y,
+        "NOVA keeps it on this computer's store, for this app only,",
+        th.dim,
+        w - 40,
+    );
+    y += 18;
+    c.text_fit(
+        &UI_SMALL,
+        x + 20,
+        y,
+        "and gives it to the app each time it starts.",
+        th.dim,
+        w - 40,
+    );
+    y += 18;
+    let field = Rect::new(x + 20, y, w - 40, 32);
+    c.rrect(field, 6, th.surface, 255);
+    c.rrect_outline(field, 6, if env.focused { env.accent } else { th.dim }, 255);
+    let dots: String = core::iter::repeat('•')
+        .take(pr.input.len().min(48))
+        .collect();
+    c.text_fit(
+        &MONO,
+        field.x + 10,
+        field.y + 21,
+        &dots,
+        th.text,
+        field.w - 20,
+    );
+    y += 52;
+    match pr.error {
+        Some(e) => c.text_fit(&UI_SMALL, x + 20, y, e, th.warn, w - 40),
+        None => c.text_fit(
+            &UI_SMALL,
+            x + 20,
+            y,
+            "Enter keeps it and starts the app · Esc cancels",
+            th.dim,
+            w - 40,
+        ),
+    };
 }
 
 fn ended_text(o: &task::Outcome) -> String {
     match &o.ending {
         task::Ending::Exited(c) => format!("{} exited with code {}.", o.app, c),
-        task::Ending::Killed { reason, .. } => format!("NOVA stopped {}: {}. The rest of the system was not affected.", o.app, reason),
+        task::Ending::Killed { reason, .. } => format!(
+            "NOVA stopped {}: {}. The rest of the system was not affected.",
+            o.app, reason
+        ),
         task::Ending::Refused(r) => format!("{} could not start: {}", o.app, r),
     }
 }
@@ -234,16 +405,32 @@ fn draw_shape(c: &mut Canvas, ch: char, r: Rect, col: Rgb) -> bool {
         let t = |k: u8| if k == 2 { 2 } else { 1 };
         let th = t(l.max(rt)).max(t(u.max(d)));
         if l > 0 {
-            c.fill(Rect::new(r.x, cy - (t(l) - 1) / 2, cx - r.x + th, t(l)), col, 255);
+            c.fill(
+                Rect::new(r.x, cy - (t(l) - 1) / 2, cx - r.x + th, t(l)),
+                col,
+                255,
+            );
         }
         if rt > 0 {
-            c.fill(Rect::new(cx, cy - (t(rt) - 1) / 2, r.x + r.w - cx, t(rt)), col, 255);
+            c.fill(
+                Rect::new(cx, cy - (t(rt) - 1) / 2, r.x + r.w - cx, t(rt)),
+                col,
+                255,
+            );
         }
         if u > 0 {
-            c.fill(Rect::new(cx - (t(u) - 1) / 2, r.y, t(u), cy - r.y + th), col, 255);
+            c.fill(
+                Rect::new(cx - (t(u) - 1) / 2, r.y, t(u), cy - r.y + th),
+                col,
+                255,
+            );
         }
         if d > 0 {
-            c.fill(Rect::new(cx - (t(d) - 1) / 2, cy, t(d), r.y + r.h - cy), col, 255);
+            c.fill(
+                Rect::new(cx - (t(d) - 1) / 2, cy, t(d), r.y + r.h - cy),
+                col,
+                255,
+            );
         }
         return true;
     }
@@ -275,7 +462,11 @@ impl App for TermApp {
         "linux-terminal"
     }
     fn title(&self) -> String {
-        if self.vt.title.is_empty() { self.title.clone() } else { format!("{} — {}", self.title, self.vt.title) }
+        if self.vt.title.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{} — {}", self.title, self.vt.title)
+        }
     }
     fn badge(&self) -> Option<&'static str> {
         Some("LINUX")
@@ -284,6 +475,10 @@ impl App for TermApp {
         true
     }
     fn render(&mut self, c: &mut Canvas, env: &Env) {
+        if let Some(pr) = &self.prompt {
+            render_prompt(c, env, &self.title, pr);
+            return;
+        }
         self.fit(c.w, c.h);
         self.drawn_size = (self.vt.cols, self.vt.rows);
         c.fill(Rect::new(0, 0, c.w, c.h), BG, 255);
@@ -308,7 +503,11 @@ impl App for TermApp {
                 if cell.attr & vt::DIM != 0 {
                     fg = mix(fg, bg, 110);
                 }
-                let cursor_here = live && self.ended.is_none() && self.vt.cursor_visible && x == self.vt.x && y == self.vt.y;
+                let cursor_here = live
+                    && self.ended.is_none()
+                    && self.vt.cursor_visible
+                    && x == self.vt.x
+                    && y == self.vt.y;
                 if cursor_here && env.focused {
                     core::mem::swap(&mut fg, &mut bg);
                     bg = env.accent;
@@ -340,20 +539,42 @@ impl App for TermApp {
         let sy = c.h - STATUS_H + 15;
         let status = match &self.ended {
             Some(m) => format!("{}  ·  Ctrl+Shift+W closes", m),
-            None if !live => format!("history: {} lines up  ·  Shift+PageDown to return", self.view_off),
+            None if !live => format!(
+                "history: {} lines up  ·  Shift+PageDown to return",
+                self.view_off
+            ),
             None => {
-                let mode = self.pid.and_then(task::term_info).map(|(_, raw, _)| if raw { "raw" } else { "line" }).unwrap_or("");
-                format!("{}  ·  {}×{}  ·  {} input", self.name, self.vt.cols, self.vt.rows, mode)
+                let mode = self
+                    .pid
+                    .and_then(task::term_info)
+                    .map(|(_, raw, _)| if raw { "raw" } else { "line" })
+                    .unwrap_or("");
+                format!(
+                    "{}  ·  {}×{}  ·  {} input",
+                    self.name, self.vt.cols, self.vt.rows, mode
+                )
             }
         };
-        let col = if self.ended.is_some() { env.th.warn } else { rgb(110, 116, 150) };
+        let col = if self.ended.is_some() {
+            env.th.warn
+        } else {
+            rgb(110, 116, 150)
+        };
         c.text_fit(&UI_SMALL, PAD, sy, &status, col, c.w - 2 * PAD);
     }
     fn key(&mut self, k: &KeyEvent, _out: &mut Vec<Action>) -> bool {
+        if self.prompt.is_some() {
+            self.prompt_key(&k.key, k.ctrl);
+            return true;
+        }
         // Shift+PageUp / PageDown: the history (local to the window).
         if k.shift && matches!(k.key, Key::PageUp | Key::PageDown) {
             let page = self.vt.rows.saturating_sub(1).max(1);
-            self.view_off = if k.key == Key::PageUp { (self.view_off + page).min(self.vt.scrollback_len()) } else { self.view_off.saturating_sub(page) };
+            self.view_off = if k.key == Key::PageUp {
+                (self.view_off + page).min(self.vt.scrollback_len())
+            } else {
+                self.view_off.saturating_sub(page)
+            };
             return true;
         }
         let key = match k.key {
@@ -378,6 +599,20 @@ impl App for TermApp {
         !bytes.is_empty() && self.send(&bytes)
     }
     fn input_bytes(&mut self, b: &[u8]) -> bool {
+        if self.prompt.is_some() {
+            // Agents and tests answer NOVA's prompt as keys.
+            for &c in b {
+                let key = match c {
+                    b'\r' | b'\n' => Key::Enter,
+                    0x7f | 0x08 => Key::Backspace,
+                    0x1b => Key::Esc,
+                    0x20..=0x7e => Key::Char(c as char),
+                    _ => continue,
+                };
+                self.prompt_key(&key, false);
+            }
+            return true;
+        }
         self.send(b)
     }
     /// Only rows that changed (and the cursor's old and new rows, and the status line).
@@ -398,7 +633,12 @@ impl App for TermApp {
         if rects.len() > self.vt.rows / 2 {
             return None;
         }
-        rects.push(Rect::new(0, PAD + self.vt.rows as i32 * self.cell_h, w + 400, STATUS_H + 8));
+        rects.push(Rect::new(
+            0,
+            PAD + self.vt.rows as i32 * self.cell_h,
+            w + 400,
+            STATUS_H + 8,
+        ));
         Some(rects)
     }
     fn tick_interval_ms(&self) -> Option<u64> {
@@ -417,13 +657,31 @@ impl App for TermApp {
         }
     }
     fn describe(&self) -> String {
-        let mut rows: Vec<String> = (0..self.vt.rows).map(|y| self.vt.row_text(y).trim_end().into()).collect();
+        if let Some(pr) = &self.prompt {
+            // Never the value: only how much has been typed.
+            return format!(
+                "terminal {} NOVA asks the owner for {} (kept by NOVA for this app only) · {} characters entered{}",
+                self.name,
+                pr.var,
+                pr.input.len(),
+                pr.error.map(|e| format!(" · {}", e)).unwrap_or_default()
+            );
+        }
+        let mut rows: Vec<String> = (0..self.vt.rows)
+            .map(|y| self.vt.row_text(y).trim_end().into())
+            .collect();
         while rows.last().is_some_and(|r| r.is_empty()) {
             rows.pop();
         }
         let state = match (&self.ended, self.pid.and_then(task::term_info)) {
             (Some(m), _) => format!("[ended] {}", m),
-            (None, Some((pg, raw, echo))) => format!("running pid {} · foreground group {} · {} mode · echo {}", self.pid.unwrap_or(0), pg, if raw { "raw" } else { "line" }, if echo { "on" } else { "off" }),
+            (None, Some((pg, raw, echo))) => format!(
+                "running pid {} · foreground group {} · {} mode · echo {}",
+                self.pid.unwrap_or(0),
+                pg,
+                if raw { "raw" } else { "line" },
+                if echo { "on" } else { "off" }
+            ),
             (None, None) => String::from(if self.starting { "starting" } else { "gone" }),
         };
         format!(

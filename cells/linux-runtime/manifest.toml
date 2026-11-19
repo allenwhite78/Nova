@@ -10,6 +10,9 @@
 # 20260816ubuntu0.24.04.1 (MPL-2.0, COPYRIGHT-ca-certificates): only the public Mozilla roots
 # (/usr/share/ca-certificates/mozilla), never a machine's local or proxy CAs. Served to Linux
 # programs at /etc/ssl/certs/ca-certificates.crt and /usr/lib/ssl/cert.pem.
+# Also (ADR-0025): GNU bash 5.2.21-2ubuntu4 (GPL-3.0-or-later, COPYRIGHT-bash) as bin/bash,
+# with ncurses' libtinfo.so.6 6.4+20240113-1ubuntu2.2 (MIT-style, COPYRIGHT-ncurses): Claude
+# Code runs its shell commands in bash or zsh only. Sources: Ubuntu's bash and ncurses packages.
 name = "linux-runtime"
 title = "Linux runtime (glibc, OpenSSL, CA roots)"
 version = "2.39-0ubuntu8.9"

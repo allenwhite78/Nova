@@ -32,6 +32,8 @@ const MB_RXF: u64 = 88;
 const MB_TXF: u64 = 96;
 const MB_NEXT_POLL: u64 = 104;
 const MB_IRQS: u64 = 112;
+const MB_PREFIX: u64 = 120;
+const MB_MODE: u64 = 124;
 
 // Connection states (the service's MB_STATE): 0 looking up the name, 1 connecting, then:
 pub const ST_OPEN: u32 = 2;
@@ -75,7 +77,13 @@ fn wr(mb: u64, off: u64, v: u32) {
 fn put_data(pages: &[u64], bytes: &[u8]) -> usize {
     let n = bytes.len().min(pages.len() * 4096);
     for (k, chunk) in bytes[..n].chunks(4096).enumerate() {
-        unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), phys_to_virt(pages[k]) as *mut u8, chunk.len()) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                chunk.as_ptr(),
+                phys_to_virt(pages[k]) as *mut u8,
+                chunk.len(),
+            )
+        };
     }
     n
 }
@@ -83,7 +91,13 @@ fn get_data(pages: &[u64], n: usize) -> Vec<u8> {
     let n = n.min(pages.len() * 4096);
     let mut out = alloc::vec![0u8; n];
     for (k, chunk) in out.chunks_mut(4096).enumerate() {
-        unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(pages[k]) as *const u8, chunk.as_mut_ptr(), chunk.len()) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                phys_to_virt(pages[k]) as *const u8,
+                chunk.as_mut_ptr(),
+                chunk.len(),
+            )
+        };
     }
     out
 }
@@ -92,7 +106,9 @@ fn launch(dev: &Device) -> Result<(u32, u64, Vec<u64>, Option<usize>), String> {
     let (pid, mb, data) = super::service::launch_with("netdrv", dev, &[])?;
     if data.len() < 16 {
         task::stop_driver(pid);
-        return Err(String::from("the network service registered too little memory"));
+        return Err(String::from(
+            "the network service registered too little memory",
+        ));
     }
     Ok((pid, mb, data, task::driver_irq(pid)))
 }
@@ -104,29 +120,63 @@ pub static POLICY_OFF: AtomicBool = AtomicBool::new(false);
 /// Start the network service for the first virtio network card. Returns a summary.
 pub fn start() -> String {
     let mut b = [0u8; 8];
-    let off = crate::fwcfg::read_file("opt/nova/netpolicy", &mut b).is_some_and(|n| &b[..n] == b"off");
+    let off =
+        crate::fwcfg::read_file("opt/nova/netpolicy", &mut b).is_some_and(|n| &b[..n] == b"off");
     POLICY_OFF.store(off, Ordering::Relaxed);
-    let dev = super::list_devices().into_iter().find(|d| (d.vendor, d.device) == (0x1af4, 0x1041));
-    let Some(dev) = dev else { return String::from("no network card") };
+    let dev = super::list_devices()
+        .into_iter()
+        .find(|d| (d.vendor, d.device) == (0x1af4, 0x1041));
+    let Some(dev) = dev else {
+        return String::from("no network card");
+    };
     match launch(&dev) {
         Ok((pid, mb, data, irq)) => {
             let seen = irq.map_or(0, |k| super::IRQ_COUNT[k].load(Ordering::Relaxed));
             let mac = mac_of(mb);
-            *NET.lock() = Some(Net { dev, pid, mb, data, irq, seen, restarts: 0, crashes: Vec::new(), dead: None, opened: 0, sent: 0, received: 0 });
+            *NET.lock() = Some(Net {
+                dev,
+                pid,
+                mb,
+                data,
+                irq,
+                seen,
+                restarts: 0,
+                crashes: Vec::new(),
+                dead: None,
+                opened: 0,
+                sent: 0,
+                received: 0,
+            });
             note_next_poll(mb);
+            let how = apply_saved();
             format!(
-                "{}: service cell 'netdrv' (driver + TCP/IP) running, MAC {}{}",
+                "{}: service cell 'netdrv' (driver + TCP/IP) running, MAC {}, {}{}",
                 super::describe(&dev),
                 mac,
-                if off { " · app allow-lists OFF (negative control)" } else { "" }
+                how,
+                if off {
+                    " · app allow-lists OFF (negative control)"
+                } else {
+                    ""
+                }
             )
         }
-        Err(e) => format!("{}: network service did not start: {}", super::describe(&dev), e),
+        Err(e) => format!(
+            "{}: network service did not start: {}",
+            super::describe(&dev),
+            e
+        ),
     }
 }
 
 fn mac_of(mb: u64) -> String {
-    let b: Vec<String> = (0..6).map(|i| format!("{:02x}", unsafe { core::ptr::read_volatile((phys_to_virt(mb) + MB_MAC + i) as *const u8) })).collect();
+    let b: Vec<String> = (0..6)
+        .map(|i| {
+            format!("{:02x}", unsafe {
+                core::ptr::read_volatile((phys_to_virt(mb) + MB_MAC + i) as *const u8)
+            })
+        })
+        .collect();
     b.join(":")
 }
 
@@ -149,20 +199,107 @@ fn restart(why: String) {
     GENERATION.fetch_add(1, Ordering::Relaxed);
     crate::klog!("net: service STOPPED ({}); restarting", why);
     let fresh = launch(&dev);
-    let mut s = NET.lock();
-    let Some(s) = s.as_mut() else { return };
-    match fresh {
-        Ok((pid, mb, data, irq)) => {
-            s.pid = pid;
-            s.mb = mb;
-            s.data = data;
-            s.irq = irq;
-            s.seen = irq.map_or(0, |k| super::IRQ_COUNT[k].load(Ordering::Relaxed));
-            s.dead = None;
-            s.restarts += 1;
-            note_next_poll(mb);
+    {
+        let mut guard = NET.lock();
+        let Some(s) = guard.as_mut() else { return };
+        match fresh {
+            Ok((pid, mb, data, irq)) => {
+                s.pid = pid;
+                s.mb = mb;
+                s.data = data;
+                s.irq = irq;
+                s.seen = irq.map_or(0, |k| super::IRQ_COUNT[k].load(Ordering::Relaxed));
+                s.dead = None;
+                s.restarts += 1;
+                note_next_poll(mb);
+            }
+            Err(e) => {
+                s.dead = Some(format!("restart failed: {}", e));
+                return;
+            }
         }
-        Err(e) => s.dead = Some(format!("restart failed: {}", e)),
+    }
+    apply_saved(); // the owner's settings again, in the fresh service
+}
+
+// ---- The owner's settings (ADR-0026): DHCP, or a static address ---------------------------
+
+const SETTINGS_NS: &str = "nova:net";
+const SETTINGS_KEY: &str = "ipv4";
+const SETTINGS_MAX: usize = 128;
+
+/// The saved settings ("dhcp" when none are saved, or no store).
+pub fn settings() -> String {
+    crate::storage::get(SETTINGS_NS, SETTINGS_KEY)
+        .and_then(|v| String::from_utf8(v).ok())
+        .filter(|t| t.len() <= SETTINGS_MAX && t.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+        .unwrap_or_else(|| String::from("dhcp"))
+}
+
+/// "dhcp", or "static <a.b.c.d>/<prefix> <gateway> <name server>": checked here for shape,
+/// and in full by the service (address, prefix and gateway in one network).
+fn well_formed(t: &str) -> bool {
+    if t == "dhcp" {
+        return true;
+    }
+    let parts: Vec<&str> = t.split(' ').collect();
+    let dotted = |x: &str| {
+        x.split('.').count() == 4
+            && x.split('.').all(|o| {
+                !o.is_empty()
+                    && o.len() <= 3
+                    && o.bytes().all(|b| b.is_ascii_digit())
+                    && o.parse::<u16>().is_ok_and(|v| v <= 255)
+            })
+    };
+    parts.len() == 4
+        && parts[0] == "static"
+        && parts[1]
+            .split_once('/')
+            .is_some_and(|(a, p)| dotted(a) && p.parse::<u8>().is_ok_and(|p| (1..=30).contains(&p)))
+        && dotted(parts[2])
+        && dotted(parts[3])
+}
+
+fn apply(t: &str) -> Result<(), String> {
+    let mb = request(7, 0, 0, t.as_bytes())?;
+    match rd(mb, MB_STATUS) {
+        0 => Ok(()),
+        3 => Err(String::from("refused: the address, prefix, router and name server must be usable, with the router in the address's network")),
+        st => Err(status_error(st).unwrap_or_default()),
+    }
+}
+
+fn apply_saved() -> String {
+    let t = settings();
+    if t == "dhcp" {
+        return String::from("address by DHCP");
+    }
+    match apply(&t) {
+        Ok(()) => format!("owner's address {}", &t[7..]),
+        Err(e) => {
+            crate::klog!("net: saved settings not applied ({}); using DHCP", e);
+            String::from("address by DHCP (saved settings refused)")
+        }
+    }
+}
+
+/// Change the settings (the owner, through the Network panel or the agent's `net-set`):
+/// applied first, saved only if the service took them, so a bad one never sticks.
+pub fn set(text: &str) -> Result<(), String> {
+    let t: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.len() > SETTINGS_MAX || !well_formed(&t) {
+        return Err(String::from(
+            "say 'dhcp' or 'static <address>/<prefix> <router> <name server>'",
+        ));
+    }
+    apply(&t)?;
+    if t == "dhcp" {
+        let _ = crate::storage::delete(SETTINGS_NS, SETTINGS_KEY);
+        Ok(())
+    } else {
+        crate::storage::put(SETTINGS_NS, SETTINGS_KEY, t.as_bytes())
+            .map_err(|_| String::from("applied, but there is no NOVA store to keep it on"))
     }
 }
 
@@ -171,17 +308,30 @@ fn restart(why: String) {
 fn request(op: u32, id: u32, arg1: u32, data: &[u8]) -> Result<u64, String> {
     let (pid, mb, pages) = match NET.lock().as_ref() {
         Some(s) if s.dead.is_none() => (s.pid, s.mb, s.data.clone()),
-        Some(s) => return Err(format!("network service {}", s.dead.clone().unwrap_or_default())),
+        Some(s) => {
+            return Err(format!(
+                "network service {}",
+                s.dead.clone().unwrap_or_default()
+            ))
+        }
         None => return Err(String::from("no network card")),
     };
-    let op = if CRASH_NEXT.swap(false, Ordering::Relaxed) { 9 } else { op };
+    let op = if CRASH_NEXT.swap(false, Ordering::Relaxed) {
+        9
+    } else {
+        op
+    };
     let n = put_data(&pages, data);
     wr(mb, MB_OP, op);
     wr(mb, MB_ARG0, id);
     wr(mb, MB_ARG1, arg1);
     wr(mb, MB_COUNT, n as u32);
     wr(mb, MB_STATUS, u32::MAX);
-    let ev = Event { kind: super::service::EV_REQUEST, id: SEQ.fetch_add(1, Ordering::Relaxed), key: 0 };
+    let ev = Event {
+        kind: super::service::EV_REQUEST,
+        id: SEQ.fetch_add(1, Ordering::Relaxed),
+        key: 0,
+    };
     match task::call_driver(pid, ev) {
         State::Waiting => {
             note_next_poll(mb);
@@ -195,7 +345,10 @@ fn request(op: u32, id: u32, arg1: u32, data: &[u8]) -> Result<u64, String> {
                 (task::Ending::Exited(c), _) => format!("exited with {}", c),
             };
             restart(why.clone());
-            Err(format!("the network service crashed ({}) and was restarted", why))
+            Err(format!(
+                "the network service crashed ({}) and was restarted",
+                why
+            ))
         }
     }
 }
@@ -223,7 +376,9 @@ pub struct Conn {
 
 fn live(c: Conn) -> Result<u32, String> {
     if c.generation != GENERATION.load(Ordering::Relaxed) {
-        return Err(String::from("the connection was lost when the network service restarted"));
+        return Err(String::from(
+            "the connection was lost when the network service restarted",
+        ));
     }
     Ok(c.id)
 }
@@ -238,7 +393,10 @@ pub fn open(host: &str, port: u16) -> Result<Conn, String> {
     if let Some(s) = NET.lock().as_mut() {
         s.opened += 1;
     }
-    Ok(Conn { id: rd(mb, MB_RESULT), generation: GENERATION.load(Ordering::Relaxed) })
+    Ok(Conn {
+        id: rd(mb, MB_RESULT),
+        generation: GENERATION.load(Ordering::Relaxed),
+    })
 }
 
 pub fn state(c: Conn) -> Result<u32, String> {
@@ -277,7 +435,11 @@ pub fn recv(c: Conn, max: usize) -> Result<(Vec<u8>, u32), String> {
         return Err(e);
     }
     let n = rd(mb, MB_COUNT) as usize;
-    let pages = NET.lock().as_ref().map(|s| s.data.clone()).unwrap_or_default();
+    let pages = NET
+        .lock()
+        .as_ref()
+        .map(|s| s.data.clone())
+        .unwrap_or_default();
     let out = get_data(&pages, n);
     if let Some(s) = NET.lock().as_mut() {
         s.received += out.len() as u64;
@@ -316,7 +478,13 @@ pub fn pending() -> bool {
     if due != 0 && crate::time::now_us() >= due {
         return true;
     }
-    NET.try_lock().is_some_and(|s| s.as_ref().is_some_and(|s| s.dead.is_none() && s.irq.is_some_and(|k| super::IRQ_COUNT[k].load(Ordering::Relaxed) != s.seen)))
+    NET.try_lock().is_some_and(|s| {
+        s.as_ref().is_some_and(|s| {
+            s.dead.is_none()
+                && s.irq
+                    .is_some_and(|k| super::IRQ_COUNT[k].load(Ordering::Relaxed) != s.seen)
+        })
+    })
 }
 
 /// When the idle loop should wake for the network (milliseconds since boot).
@@ -330,7 +498,9 @@ pub fn pump() {
     let due = {
         let mut s = NET.lock();
         let Some(s) = s.as_mut() else { return };
-        let now = s.irq.map_or(s.seen, |k| super::IRQ_COUNT[k].load(Ordering::Relaxed));
+        let now = s
+            .irq
+            .map_or(s.seen, |k| super::IRQ_COUNT[k].load(Ordering::Relaxed));
         let timer = crate::time::now_us() >= NEXT_POLL_US.load(Ordering::Relaxed);
         if s.dead.is_some() || (now == s.seen && !timer) {
             false
@@ -351,12 +521,18 @@ pub fn crash_next() {
 /// Fetch `path` from an HTTP server (plain HTTP/1.0; for tests and diagnostics). Returns
 /// the whole response (headers and body).
 pub fn http_get(host: &str, port: u16, path: &str, timeout_us: u64) -> Result<Vec<u8>, String> {
-    if path.bytes().any(|b| b < 0x21 || b == 0x7F) || !path.starts_with('/') || host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+    if path.bytes().any(|b| b < 0x21 || b == 0x7F)
+        || !path.starts_with('/')
+        || host.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
         return Err(String::from("bad host or path"));
     }
     let end = crate::time::now_us() + timeout_us;
     let c = open(host, port)?;
-    let req = format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: NOVA\r\nConnection: close\r\n\r\n", path, host);
+    let req = format!(
+        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: NOVA\r\nConnection: close\r\n\r\n",
+        path, host
+    );
     let mut sent = 0;
     let mut out = Vec::new();
     loop {
@@ -411,6 +587,9 @@ pub struct Info {
     pub ip: [u8; 4],
     pub gateway: [u8; 4],
     pub dns: [u8; 4],
+    pub prefix: u8,
+    /// "dhcp" or "static"
+    pub mode: &'static str,
     pub frames_in: u64,
     pub frames_out: u64,
     pub interrupts: u64,
@@ -427,7 +606,13 @@ pub fn info() -> Option<Info> {
     let s = NET.lock();
     let s = s.as_ref()?;
     let live = s.dead.is_none();
-    let ip4 = |off| if live { rd(s.mb, off).to_le_bytes() } else { [0; 4] };
+    let ip4 = |off| {
+        if live {
+            rd(s.mb, off).to_le_bytes()
+        } else {
+            [0; 4]
+        }
+    };
     Some(Info {
         device: super::describe(&s.dev),
         pid: s.pid,
@@ -435,6 +620,12 @@ pub fn info() -> Option<Info> {
         ip: ip4(MB_IP),
         gateway: ip4(MB_GW),
         dns: ip4(MB_DNS),
+        prefix: if live { rd(s.mb, MB_PREFIX) as u8 } else { 0 },
+        mode: if live && rd(s.mb, MB_MODE) == 1 {
+            "static"
+        } else {
+            "dhcp"
+        },
         frames_in: if live { rd64(s.mb, MB_RXF) } else { 0 },
         frames_out: if live { rd64(s.mb, MB_TXF) } else { 0 },
         interrupts: if live { rd64(s.mb, MB_IRQS) } else { 0 },
@@ -457,6 +648,9 @@ pub fn describe(bdf: u16) -> Option<String> {
     }
     Some(match &s.dead {
         Some(d) => format!("stopped: {}", d),
-        None => format!("running, pid {}, {} connection(s) opened, {} restart(s)", s.pid, s.opened, s.restarts),
+        None => format!(
+            "running, pid {}, {} connection(s) opened, {} restart(s)",
+            s.pid, s.opened, s.restarts
+        ),
     })
 }

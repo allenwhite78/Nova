@@ -155,5 +155,18 @@ QEMU TCG. The kernel is built soft-float, so every floating-point operation runs
 | A keystroke in the bar | repaints the bar only: 640 × 212 px | `power` → `last_region` |
 | Boot self-test (37 known answers and hostile inputs) | 8.7–12.6 ms | boot trace stage `intent` |
 
+## Claude Code in a cell (ADR-0025) — 19 Nov 2026
+
+QEMU TCG (no KVM), 4 GiB, Claude Code 2.1.326 with its JIT off (`BUN_JSC_useJIT=0`), against the fake API on the host. Rough timings from the acceptance run, not a benchmark.
+
+| Metric | Result | How measured |
+|---|---|---|
+| Launch → first screen (trust question) | ~1–2 min | `_claude`: `launch claude-test` until the screen shows it |
+| A message → streamed reply shown | ~5–10 s | `_claude`: `term-send` until "Hello from the fake API" |
+| A Bash tool call (`echo`) → result shown | ~1–3 min (bash snapshot, ripgrep start-up: each a fresh copy of a 371 MB program) | `_claude` |
+| Same program on the build machine (Linux, JIT off) | under 1 s to the first screen | `tools`-free pty run |
+
+There is no vDSO: every `clock_gettime` (JavaScriptCore calls it constantly) is a system call. KVM numbers come later.
+
 ## Comparison with Linux — not yet measured
 The brief requires comparing against Linux on equivalent QEMU hardware. Planned method for Milestone 2: same QEMU command line and firmware, booting (a) a minimal Linux kernel with an initramfs that prints a marker to serial and (b) the same with a framebuffer console. Record power-on → marker and kernel-entry → marker (Linux `printk` time) over 10 runs each, under both KVM and TCG. **No comparative claims until those runs are in this file.**

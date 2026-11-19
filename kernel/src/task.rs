@@ -134,7 +134,11 @@ pub fn register_local(title: &str, caps: &str, wasm: Vec<u8>) -> String {
     let name = alloc::format!("local-{}", LOCAL_SEQ.fetch_add(1, Ordering::Relaxed));
     let mut bits = 0u16;
     for c in caps.split(',') {
-        bits |= CAP_NAMES.iter().find(|(_, n)| *n == c.trim()).map(|(b, _)| *b).unwrap_or(0);
+        bits |= CAP_NAMES
+            .iter()
+            .find(|(_, n)| *n == c.trim())
+            .map(|(b, _)| *b)
+            .unwrap_or(0);
     }
     let title: String = title.chars().filter(|c| !c.is_control()).take(40).collect();
     let mut list = LOCAL_APPS.lock();
@@ -142,7 +146,12 @@ pub fn register_local(title: &str, caps: &str, wasm: Vec<u8>) -> String {
     if list.len() >= MAX_LOCAL_APPS {
         list.remove(0);
     }
-    list.push(LocalApp { name: name.clone(), title, caps: bits & LOCAL_CAPS, wasm });
+    list.push(LocalApp {
+        name: name.clone(),
+        title,
+        caps: bits & LOCAL_CAPS,
+        wasm,
+    });
     name
 }
 
@@ -163,7 +172,11 @@ fn manifest_caps(manifest: &str) -> u16 {
         if let Some(rest) = line.trim().strip_prefix("capabilities") {
             for item in rest.split('"').skip(1).step_by(2) {
                 // Unknown capabilities grant nothing.
-                caps |= CAP_NAMES.iter().find(|(_, n)| *n == item).map(|(b, _)| *b).unwrap_or(0);
+                caps |= CAP_NAMES
+                    .iter()
+                    .find(|(_, n)| *n == item)
+                    .map(|(b, _)| *b)
+                    .unwrap_or(0);
             }
         }
     }
@@ -192,7 +205,11 @@ fn manifest_field_max(manifest: &str, key: &str, max: usize) -> Option<String> {
 }
 
 fn caps_list(c: u16) -> String {
-    let names: Vec<&str> = CAP_NAMES.iter().filter(|(b, _)| c & b != 0).map(|(_, n)| *n).collect();
+    let names: Vec<&str> = CAP_NAMES
+        .iter()
+        .filter(|(b, _)| c & b != 0)
+        .map(|(_, n)| *n)
+        .collect();
     names.join(",")
 }
 
@@ -204,20 +221,118 @@ pub fn program_elf(name: &str) -> Option<&'static [u8]> {
     if let Some(e) = cells::read(&alloc::format!("{}/app.elf", name)) {
         return Some(e);
     }
-    let m = String::from_utf8_lossy(cells::read(&alloc::format!("{}/manifest.toml", name))?).into_owned();
+    let m = String::from_utf8_lossy(cells::read(&alloc::format!("{}/manifest.toml", name))?)
+        .into_owned();
     let other = manifest_field(&m, "program")?;
-    if other == name || other.is_empty() || !other.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+    if other == name
+        || other.is_empty()
+        || !other
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
         return None;
     }
     // Only Linux programs, and only for a Linux manifest.
-    let om = String::from_utf8_lossy(cells::read(&alloc::format!("{}/manifest.toml", other))?).into_owned();
-    if manifest_field(&m, "abi").as_deref() != Some("linux") || manifest_field(&om, "abi").as_deref() != Some("linux") {
+    let om = String::from_utf8_lossy(cells::read(&alloc::format!("{}/manifest.toml", other))?)
+        .into_owned();
+    if manifest_field(&m, "abi").as_deref() != Some("linux")
+        || manifest_field(&om, "abi").as_deref() != Some("linux")
+    {
         return None;
     }
     cells::read(&alloc::format!("{}/app.elf", other))
 }
 
 /// The window title and capabilities an app's signed manifest grants (None if not an app).
+/// The environment variable a Linux cell's signed manifest asks the owner to provide
+/// (`secret = "NAME"`, ADR-0025): an uppercase name that the system itself never sets.
+pub fn manifest_secret(name: &str) -> Option<String> {
+    let m = cells::read(&alloc::format!("{}/manifest.toml", name))?;
+    let v = manifest_field_max(&String::from_utf8_lossy(m), "secret", 64)?;
+    let ok = !v.is_empty()
+        && v.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !v.as_bytes()[0].is_ascii_digit()
+        && !v.starts_with("LD_")
+        && !matches!(v.as_str(), "HOME" | "PATH" | "TERM" | "LANG" | "SHELL");
+    ok.then_some(v)
+}
+
+/// First-start files for a Linux cell's private folder: `home_seed = "<cell file>:<folder
+/// path> ..."` in its signed manifest. Each is written only while the folder lacks it, so the
+/// app's own later changes stay (ADR-0025: Claude Code's settings for its first start).
+fn seed_home(name: &str) {
+    let Some(m) = cells::read(&alloc::format!("{}/manifest.toml", name)) else {
+        return;
+    };
+    let m = String::from_utf8_lossy(m);
+    if manifest_caps(&m) & CAP_STORE == 0 {
+        return;
+    }
+    let Some(list) = manifest_field_max(&m, "home_seed", 256) else {
+        return;
+    };
+    let ns = linux::folder(name);
+    for pair in list.split_whitespace().take(4) {
+        let Some((src, dst)) = pair.split_once(':') else {
+            continue;
+        };
+        let ok = |p: &str| {
+            !p.is_empty()
+                && p.len() <= 150
+                && !p.starts_with('/')
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+                && !p.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+        };
+        if !ok(src) || !ok(dst) {
+            continue;
+        }
+        let Some(data) = cells::read(&alloc::format!("{}/{}", name, src)) else {
+            continue;
+        };
+        if data.len() <= 64 * 1024 && crate::storage::get(&ns, dst).is_none() {
+            let _ = crate::storage::put(&ns, dst, data);
+        }
+    }
+}
+
+/// The owner's secret for a cell: kept on the NOVA store under the system's own namespace
+/// (a ':' no cell name can contain, so no app's store or files reach it). Only
+/// `spawn_terminal` hands it on, as the declared variable.
+const SECRET_NS: &str = "nova:secret";
+pub const SECRET_MIN: usize = 8;
+pub const SECRET_MAX: usize = 256;
+
+fn secret_key(cell: &str) -> String {
+    String::from(cell)
+}
+
+pub fn secret_valid(v: &str) -> bool {
+    (SECRET_MIN..=SECRET_MAX).contains(&v.len()) && v.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+pub fn secret_get(cell: &str) -> Option<String> {
+    let v = crate::storage::get(SECRET_NS, &secret_key(cell))?;
+    String::from_utf8(v).ok().filter(|v| secret_valid(v))
+}
+
+pub fn secret_set(cell: &str, v: &str) -> Result<(), &'static str> {
+    if manifest_secret(cell).is_none() {
+        return Err("this app asks for no secret");
+    }
+    if !secret_valid(v) {
+        return Err("8 to 256 visible characters, no spaces");
+    }
+    crate::storage::put(SECRET_NS, &secret_key(cell), v.as_bytes())
+        .map_err(|_| "no NOVA store to keep it on")
+}
+
+/// Forget a cell's secret. True if there was one.
+pub fn secret_clear(cell: &str) -> bool {
+    crate::storage::delete(SECRET_NS, &secret_key(cell)).unwrap_or(false)
+}
+
 pub fn app_manifest(name: &str) -> Option<(String, u16)> {
     if is_local(name) {
         return local_app(name).map(|a| (a.title, a.caps));
@@ -225,20 +340,26 @@ pub fn app_manifest(name: &str) -> Option<(String, u16)> {
     if program_elf(name).is_none() {
         cells::read(&alloc::format!("{}/app.wasm", name))?;
     }
-    let m = cells::read(&alloc::format!("{}/manifest.toml", name)).map(|m| String::from_utf8_lossy(m).into_owned())?;
+    let m = cells::read(&alloc::format!("{}/manifest.toml", name))
+        .map(|m| String::from_utf8_lossy(m).into_owned())?;
     let title = manifest_field(&m, "title").unwrap_or_else(|| String::from(name));
     Some((title, manifest_caps(&m)))
 }
 
 /// A Linux program whose signed manifest says `terminal = "yes"`: it opens in a terminal window.
 pub fn is_terminal_program(name: &str) -> bool {
-    let Some(m) = cells::read(&alloc::format!("{}/manifest.toml", name)) else { return false };
+    let Some(m) = cells::read(&alloc::format!("{}/manifest.toml", name)) else {
+        return false;
+    };
     let m = String::from_utf8_lossy(m);
-    manifest_field(&m, "abi").is_some_and(|v| v == "linux") && manifest_field(&m, "terminal").is_some_and(|v| v == "yes")
+    manifest_field(&m, "abi").is_some_and(|v| v == "linux")
+        && manifest_field(&m, "terminal").is_some_and(|v| v == "yes")
 }
 
 pub fn has_window_capability(name: &str) -> bool {
-    app_manifest(name).map(|(_, c)| c & CAP_WINDOW != 0).unwrap_or(false)
+    app_manifest(name)
+        .map(|(_, c)| c & CAP_WINDOW != 0)
+        .unwrap_or(false)
 }
 
 // ---- the ring 3 boundary (assembly) ----------------------------------------------------
@@ -522,9 +643,12 @@ pub fn init() -> Result<(), &'static str> {
         // MXCSR default: all SIMD exceptions masked.
         clean.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
         arch::wrmsr(MSR_EFER, arch::rdmsr(MSR_EFER) | 1); // SCE
-        // SYSCALL: CS=0x08, SS=0x10.  SYSRET (64-bit): CS=0x10+16=0x20|3, SS=0x10+8=0x18|3.
+                                                          // SYSCALL: CS=0x08, SS=0x10.  SYSRET (64-bit): CS=0x10+16=0x20|3, SS=0x10+8=0x18|3.
         arch::wrmsr(MSR_STAR, (0x10u64 << 48) | (0x08u64 << 32));
-        arch::wrmsr(MSR_LSTAR, nova_syscall_entry as unsafe extern "C" fn() as usize as u64);
+        arch::wrmsr(
+            MSR_LSTAR,
+            nova_syscall_entry as unsafe extern "C" fn() as usize as u64,
+        );
         // Mask IF (no interrupts until on the kernel stack), TF, DF and AC (so SMAP holds).
         arch::wrmsr(MSR_SFMASK, (1 << 9) | (1 << 8) | (1 << 10) | (1 << 18));
     }
@@ -585,7 +709,11 @@ struct Proc {
 
 /// The protection key bits for a page this process maps at `va`.
 fn pkey_bits(p: &Proc, va: u64) -> u64 {
-    p.pkeys.iter().rev().find(|(s, e, _)| va >= *s && va < *e).map_or(0, |(_, _, k)| (*k as u64) << 59)
+    p.pkeys
+        .iter()
+        .rev()
+        .find(|(s, e, _)| va >= *s && va < *e)
+        .map_or(0, |(_, _, k)| (*k as u64) << 59)
 }
 
 /// Data pages in a driver service's mailbox (64 KiB per request).
@@ -628,6 +756,16 @@ static mut SWITCH_FX: Option<[u8; FX_MAX]> = None;
 #[inline(never)]
 #[cold]
 fn deliver_now(pid: u32, space: Space, f: &SyscallFrame, v: i64) {
+    if PROCS
+        .lock()
+        .iter_mut()
+        .find(|p| p.pid == pid)
+        .is_some_and(linux::child_would_end)
+    {
+        // A child process's death by signal: give up the CPU; the switch ends just it.
+        unsafe { SWITCH_CTX = frame_ctx(f, v as u64) };
+        leave_user(RESULT_SWITCH)
+    }
     let fx = fx_now();
     let mut ctx = frame_ctx(f, v as u64);
     let d = match PROCS.lock().iter_mut().find(|p| p.pid == pid) {
@@ -655,7 +793,26 @@ fn fx_now() -> [u8; FX_MAX] {
 /// The registers of the thread that just gave up the CPU. Written only with interrupts off
 /// (system-call entry masks them; the timer interrupt runs with them off), read by
 /// `activate` right after, on the one CPU.
-static mut SWITCH_CTX: Ctx = Ctx { rax: 0, rbx: 0, rcx: 0, rdx: 0, rsi: 0, rdi: 0, rbp: 0, r8: 0, r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0, r15: 0, rip: 0, rsp: 0, rflags: 0 };
+static mut SWITCH_CTX: Ctx = Ctx {
+    rax: 0,
+    rbx: 0,
+    rcx: 0,
+    rdx: 0,
+    rsi: 0,
+    rdi: 0,
+    rbp: 0,
+    r8: 0,
+    r9: 0,
+    r10: 0,
+    r11: 0,
+    r12: 0,
+    r13: 0,
+    r14: 0,
+    r15: 0,
+    rip: 0,
+    rsp: 0,
+    rflags: 0,
+};
 /// When the running thread's time slice ends (0: no other thread is ready, no slicing), or,
 /// while every thread sleeps, when the next one wakes.
 static SLICE_END_US: AtomicU64 = AtomicU64::new(0);
@@ -809,12 +966,35 @@ const LATER: i64 = i64::MIN + 1;
 /// Work a system call does after unlocking the process table, because it may run another
 /// task (the disk driver) or wait for a device interrupt.
 enum Later {
-    Get { ns: String, key: String, buf: u64, max: u64 },
-    Put { ns: String, key: String, val: Vec<u8> },
-    Del { ns: String, key: String },
-    Volume { g: crate::storage::Grant, off: u64, buf: u64, len: u64 },
-    Irq { slot: usize, seen: u64, timeout_us: u64 },
-    Sound { pcm: Vec<u8> },
+    Get {
+        ns: String,
+        key: String,
+        buf: u64,
+        max: u64,
+    },
+    Put {
+        ns: String,
+        key: String,
+        val: Vec<u8>,
+    },
+    Del {
+        ns: String,
+        key: String,
+    },
+    Volume {
+        g: crate::storage::Grant,
+        off: u64,
+        buf: u64,
+        len: u64,
+    },
+    Irq {
+        slot: usize,
+        seen: u64,
+        timeout_us: u64,
+    },
+    Sound {
+        pcm: Vec<u8>,
+    },
 }
 
 pub const SYS_EXIT: u64 = 0;
@@ -857,7 +1037,12 @@ fn check_user_range(space: Space, ptr: u64, len: u64, write: bool) -> Result<(),
             Some(m) if m.user && (!write || m.writable) => {}
             // A Linux program's reserved memory it hasn't touched yet: touch it now.
             None if CUR_LINUX.load(Ordering::Relaxed) && linux::fault_in(space, page, write) => {}
-            Some(m) if m.user && write && !m.writable && CUR_LINUX.load(Ordering::Relaxed) && linux::cow_fault(space, page) => {}
+            Some(m)
+                if m.user
+                    && write
+                    && !m.writable
+                    && CUR_LINUX.load(Ordering::Relaxed)
+                    && linux::cow_fault(space, page) => {}
             _ => return Err(EFAULT),
         }
         page += PAGE;
@@ -893,7 +1078,11 @@ fn require(p: &mut Proc, cap: u16, what: &str) -> Result<(), i64> {
         if p.denied.len() < 16 {
             p.denied.push(String::from(what));
         }
-        crate::klog!("app '{}': capability '{}' denied (not in signed manifest)", p.name, what);
+        crate::klog!(
+            "app '{}': capability '{}' denied (not in signed manifest)",
+            p.name,
+            what
+        );
         Err(EPERM)
     }
 }
@@ -903,7 +1092,10 @@ fn text_arg(space: Space, ptr: u64, len: u64) -> Result<String, i64> {
         return Err(EINVAL);
     }
     let bytes = copy_from_user(space, ptr, len)?;
-    Ok(String::from_utf8_lossy(&bytes).chars().filter(|c| !c.is_control()).collect())
+    Ok(String::from_utf8_lossy(&bytes)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect())
 }
 
 #[no_mangle]
@@ -937,21 +1129,35 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                 }
             }
         }
-        let (r, later, ns, space) = {
+        let (r, later, ns, space, unsaved) = {
             let mut procs = PROCS.lock();
-            let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else { return ENOSYS };
+            let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else {
+                return ENOSYS;
+            };
             p.syscalls += 1;
             let space = p.space;
             let r = linux::syscall(p, space, f);
-            let later = if r == Err(linux::LATER) { linux::take_later(p) } else { None };
-            (r, later, linux::folder(&p.name), space)
+            let later = if r == Err(linux::LATER) {
+                linux::take_later(p)
+            } else {
+                None
+            };
+            let unsaved = linux::take_unsaved(p);
+            (r, later, linux::folder(&p.name), space, unsaved)
         };
+        if !unsaved.is_empty() {
+            linux::save_unsaved(&ns, unsaved);
+        }
         let v = match r {
             Ok(v) => v,
             Err(e) if e == i64::MIN + 2 => leave_user(RESULT_EXIT),
             Err(linux::EXEC) => {
                 // The process runs another program: start it, with fresh SIMD state and TLS.
-                let ctx = PROCS.lock().iter_mut().find(|p| p.pid == pid).and_then(|p| p.linux.as_mut().and_then(|l| l.exec_ctx.take()));
+                let ctx = PROCS
+                    .lock()
+                    .iter_mut()
+                    .find(|p| p.pid == pid)
+                    .and_then(|p| p.linux.as_mut().and_then(|l| l.exec_ctx.take()));
                 let Some(ctx) = ctx else { return ENOSYS };
                 unsafe {
                     SWITCH_CTX = ctx;
@@ -985,7 +1191,11 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
         };
         // A signal for this thread (raised by this call, or by another thread): its handler
         // runs now, with the call's result saved in the frame.
-        let due = PROCS.lock().iter().find(|p| p.pid == pid).is_some_and(linux::signal_due);
+        let due = PROCS
+            .lock()
+            .iter()
+            .find(|p| p.pid == pid)
+            .is_some_and(linux::signal_due);
         if due {
             deliver_now(pid, space, f, v);
         }
@@ -1008,7 +1218,9 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
     }
     let pid = CUR_PID.load(Ordering::Relaxed);
     let mut procs = PROCS.lock();
-    let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else { return ENOSYS };
+    let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else {
+        return ENOSYS;
+    };
     p.syscalls += 1;
     let space = p.space;
     let mut later: Option<Later> = None;
@@ -1044,7 +1256,11 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             }
             let bytes = (a + PAGE - 1) & !(PAGE - 1);
             if p.heap_used + bytes > HEAP_QUOTA {
-                crate::klog!("app '{}': memory request refused (quota {} MiB)", p.name, HEAP_QUOTA >> 20);
+                crate::klog!(
+                    "app '{}': memory request refused (quota {} MiB)",
+                    p.name,
+                    HEAP_QUOTA >> 20
+                );
                 return Err(ENOMEM);
             }
             let va = if b == 0 {
@@ -1052,8 +1268,10 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                 p.heap_next += bytes + PAGE; // an unmapped guard page between regions
                 va
             } else {
-                let in_grow = b >= GROW_REGION.0 && b.checked_add(bytes).map_or(false, |e| e <= GROW_REGION.1);
-                let in_code = b >= CODE_REGION.0 && b.checked_add(bytes).map_or(false, |e| e <= CODE_REGION.1);
+                let in_grow = b >= GROW_REGION.0
+                    && b.checked_add(bytes).map_or(false, |e| e <= GROW_REGION.1);
+                let in_code = b >= CODE_REGION.0
+                    && b.checked_add(bytes).map_or(false, |e| e <= CODE_REGION.1);
                 if b % PAGE != 0 || !(in_grow || in_code) {
                     return Err(EINVAL);
                 }
@@ -1067,7 +1285,14 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                 b
             };
             for i in 0..bytes / PAGE {
-                if map_fresh(space, va + i * PAGE, USER | WRITABLE | NO_EXECUTE | pkey_bits(p, va + i * PAGE), &[]).is_err() {
+                if map_fresh(
+                    space,
+                    va + i * PAGE,
+                    USER | WRITABLE | NO_EXECUTE | pkey_bits(p, va + i * PAGE),
+                    &[],
+                )
+                .is_err()
+                {
                     p.heap_used += i * PAGE;
                     return Err(ENOMEM);
                 }
@@ -1101,9 +1326,18 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             later = Some(match op {
                 0 => {
                     check_user_range(space, c, vlen, true)?;
-                    Later::Get { ns, key, buf: c, max: vlen }
+                    Later::Get {
+                        ns,
+                        key,
+                        buf: c,
+                        max: vlen,
+                    }
                 }
-                1 => Later::Put { ns, key, val: copy_from_user(space, c, vlen)? },
+                1 => Later::Put {
+                    ns,
+                    key,
+                    val: copy_from_user(space, c, vlen)?,
+                },
                 2 => Later::Del { ns, key },
                 _ => return Err(EINVAL),
             });
@@ -1114,7 +1348,10 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             // Read-only by construction: there is no matching write call.
             require(p, CAP_VOLUME, "volume")?;
             let Some(g) = p.volume else {
-                crate::klog!("app '{}': volume read refused (no volume granted to this run)", p.name);
+                crate::klog!(
+                    "app '{}': volume read refused (no volume granted to this run)",
+                    p.name
+                );
                 return Err(EPERM);
             };
             let len = f.rdx;
@@ -1122,7 +1359,12 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                 return Err(EINVAL);
             }
             check_user_range(space, b, len, true)?;
-            later = Some(Later::Volume { g, off: a, buf: b, len });
+            later = Some(Later::Volume {
+                g,
+                off: a,
+                buf: b,
+                len,
+            });
             Err(LATER)
         }
         SYS_DEV_MAP => {
@@ -1130,7 +1372,10 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             // executable, into DEVICE_REGION; returns their address.
             require(p, CAP_DEVICE, "device")?;
             let Some(g) = p.device.as_ref() else {
-                crate::klog!("app '{}': device access refused (no device granted to this run)", p.name);
+                crate::klog!(
+                    "app '{}': device access refused (no device granted to this run)",
+                    p.name
+                );
                 return Err(EPERM);
             };
             let (phys, len) = crate::devices::bar(g, a as u8).ok_or(EINVAL)?;
@@ -1147,7 +1392,13 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                 if withheld.iter().any(|&(s, e)| pa < e && pa + PAGE > s) {
                     continue;
                 }
-                space.map(va + i * PAGE, pa, USER | WRITABLE | NO_EXECUTE | vmm::UNCACHED).map_err(|_| ENOMEM)?;
+                space
+                    .map(
+                        va + i * PAGE,
+                        pa,
+                        USER | WRITABLE | NO_EXECUTE | vmm::UNCACHED,
+                    )
+                    .map_err(|_| ENOMEM)?;
                 p.mmio_pages.push(va + i * PAGE);
             }
             Ok(va as i64)
@@ -1177,7 +1428,10 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                         return Err(EINVAL);
                     }
                     let m = space.translate(va).ok_or(EINVAL)?;
-                    if !iovas.iter().any(|(pid, pa, _)| *pid == p.pid && *pa == m.phys) {
+                    if !iovas
+                        .iter()
+                        .any(|(pid, pa, _)| *pid == p.pid && *pa == m.phys)
+                    {
                         return Err(EINVAL);
                     }
                     phys.push(m.phys);
@@ -1194,7 +1448,12 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                         return Err(EINVAL);
                     }
                     let m = space.translate(va).ok_or(EINVAL)?;
-                    DMA_IOVAS.lock().iter().any(|(pid, pa, _)| *pid == p.pid && *pa == m.phys).then_some(m.phys).ok_or(EINVAL)
+                    DMA_IOVAS
+                        .lock()
+                        .iter()
+                        .any(|(pid, pa, _)| *pid == p.pid && *pa == m.phys)
+                        .then_some(m.phys)
+                        .ok_or(EINVAL)
                 };
                 let mb = own(a)?;
                 let mut data = Vec::new();
@@ -1209,7 +1468,12 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                     return Err(EINVAL);
                 }
                 let m = space.translate(a & !(PAGE - 1)).ok_or(EINVAL)?;
-                let iova = DMA_IOVAS.lock().iter().find(|(pid, pa, _)| *pid == p.pid && *pa == m.phys).map(|x| x.2).ok_or(EINVAL)?;
+                let iova = DMA_IOVAS
+                    .lock()
+                    .iter()
+                    .find(|(pid, pa, _)| *pid == p.pid && *pa == m.phys)
+                    .map(|x| x.2)
+                    .ok_or(EINVAL)?;
                 return Ok((iova + (a & (PAGE - 1))) as i64);
             }
             if a == 0 || a > 16 || (p.dma_next - DMA_REGION) / PAGE + a > MAX_DMA_PAGES {
@@ -1219,7 +1483,10 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             for i in 0..a {
                 let f = pmm::alloc(1).ok_or(ENOMEM)?;
                 unsafe { core::ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, PAGE as usize) };
-                if space.map(va + i * PAGE, f, USER | WRITABLE | NO_EXECUTE).is_err() {
+                if space
+                    .map(va + i * PAGE, f, USER | WRITABLE | NO_EXECUTE)
+                    .is_err()
+                {
                     pmm::free(f, 1);
                     return Err(ENOMEM);
                 }
@@ -1235,9 +1502,15 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             // a = interrupts seen so far, b = timeout (µs, at most 1 s). Sleeps until the
             // granted device interrupts; returns its interrupt count.
             require(p, CAP_DEVICE, "device")?;
-            let Some(g) = p.device.as_ref() else { return Err(EPERM) };
+            let Some(g) = p.device.as_ref() else {
+                return Err(EPERM);
+            };
             let slot = crate::devices::irq_slot(g).ok_or(ENODEV)?;
-            later = Some(Later::Irq { slot, seen: a, timeout_us: b.min(1_000_000) });
+            later = Some(Later::Irq {
+                slot,
+                seen: a,
+                timeout_us: b.min(1_000_000),
+            });
             Err(LATER)
         }
         SYS_SOUND => {
@@ -1246,7 +1519,9 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             if b == 0 || b > (1 << 20) {
                 return Err(EINVAL);
             }
-            later = Some(Later::Sound { pcm: copy_from_user(space, a, b)? });
+            later = Some(Later::Sound {
+                pcm: copy_from_user(space, a, b)?,
+            });
             Err(LATER)
         }
         SYS_PKEY => {
@@ -1267,7 +1542,9 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                 let mut n = 0;
                 let mut va = LOAD_MIN;
                 while va < LOAD_MIN + 2 * MAX_IMAGE_BYTES {
-                    if space.translate(va).is_some_and(|m| m.user && !m.writable) && space.set_pkey(va, c as u8) {
+                    if space.translate(va).is_some_and(|m| m.user && !m.writable)
+                        && space.set_pkey(va, c as u8)
+                    {
                         n += 1;
                     }
                     va += PAGE;
@@ -1275,9 +1552,20 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
                 return Ok(n);
             }
             let start = a & !(PAGE - 1);
-            let end = a.checked_add(b).ok_or(EINVAL)?.checked_add(PAGE - 1).ok_or(EINVAL)? & !(PAGE - 1);
+            let end = a
+                .checked_add(b)
+                .ok_or(EINVAL)?
+                .checked_add(PAGE - 1)
+                .ok_or(EINVAL)?
+                & !(PAGE - 1);
             let in_region = |r: (u64, u64)| start >= r.0 && end <= r.1;
-            if c == 0 || c > 15 || end <= start || !(in_region(GROW_REGION) || in_region(CODE_REGION) || in_region((HEAP_REGION, GROW_REGION.0))) {
+            if c == 0
+                || c > 15
+                || end <= start
+                || !(in_region(GROW_REGION)
+                    || in_region(CODE_REGION)
+                    || in_region((HEAP_REGION, GROW_REGION.0)))
+            {
                 return Err(EINVAL);
             }
             if p.pkeys.len() >= 32 {
@@ -1298,11 +1586,18 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             // Writable code pages become executable and never writable again: memory is
             // writable or executable, never both, and the change is one-way.
             if !p.wasm {
-                crate::klog!("app '{}': refused to seal code (not the WebAssembly runtime)", p.name);
+                crate::klog!(
+                    "app '{}': refused to seal code (not the WebAssembly runtime)",
+                    p.name
+                );
                 return Err(EPERM);
             }
             let bytes = (b + PAGE - 1) & !(PAGE - 1);
-            if a % PAGE != 0 || b == 0 || a < CODE_REGION.0 || a.checked_add(bytes).map_or(true, |e| e > CODE_REGION.1) {
+            if a % PAGE != 0
+                || b == 0
+                || a < CODE_REGION.0
+                || a.checked_add(bytes).map_or(true, |e| e > CODE_REGION.1)
+            {
                 return Err(EINVAL);
             }
             if (0..bytes / PAGE).any(|i| space.translate(a + i * PAGE).is_none()) {
@@ -1311,7 +1606,9 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             for i in 0..bytes / PAGE {
                 let va = a + i * PAGE;
                 if let Some(frame) = space.unmap(va) {
-                    space.map(va, frame, USER | pkey_bits(p, va)).map_err(|_| ENOMEM)?;
+                    space
+                        .map(va, frame, USER | pkey_bits(p, va))
+                        .map_err(|_| ENOMEM)?;
                 }
             }
             p.code_bytes += bytes;
@@ -1321,7 +1618,11 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
             // Return memory obtained with SYS_MAP. Code, stack and the module are not in
             // these regions, so they can never be unmapped.
             let bytes = (b + PAGE - 1) & !(PAGE - 1);
-            if a % PAGE != 0 || b == 0 || a < HEAP_REGION || a.checked_add(bytes).map_or(true, |e| e > GROW_REGION.1) {
+            if a % PAGE != 0
+                || b == 0
+                || a < HEAP_REGION
+                || a.checked_add(bytes).map_or(true, |e| e > GROW_REGION.1)
+            {
                 return Err(EINVAL);
             }
             let mut freed = 0;
@@ -1422,7 +1723,9 @@ extern "C" fn nova_syscall(f: &mut SyscallFrame) -> i64 {
 fn run_later(space: Space, l: Later) -> Result<i64, i64> {
     match l {
         Later::Get { ns, key, buf, max } => {
-            let Some(v) = crate::storage::get(&ns, &key) else { return Err(ENOENT) };
+            let Some(v) = crate::storage::get(&ns, &key) else {
+                return Err(ENOENT);
+            };
             let n = v.len().min(max as usize);
             copy_to_user(space, buf, &v[..n])?;
             Ok(v.len() as i64)
@@ -1431,7 +1734,9 @@ fn run_later(space: Space, l: Later) -> Result<i64, i64> {
             crate::storage::put(&ns, &key, &val).map_err(|_| ENOSPC)?;
             Ok(val.len() as i64)
         }
-        Later::Del { ns, key } => crate::storage::delete(&ns, &key).map(|d| d as i64).map_err(|_| ENOSPC),
+        Later::Del { ns, key } => crate::storage::delete(&ns, &key)
+            .map(|d| d as i64)
+            .map_err(|_| ENOSPC),
         Later::Volume { g, off, buf, len } => {
             let mut data = alloc::vec![0u8; len as usize];
             match crate::storage::read_volume(&g, off, &mut data) {
@@ -1442,8 +1747,14 @@ fn run_later(space: Space, l: Later) -> Result<i64, i64> {
             copy_to_user(space, buf, &data)?;
             Ok(len as i64)
         }
-        Later::Sound { pcm } => crate::devices::sound::play(&pcm).map(|n| n as i64).map_err(|_| EIO),
-        Later::Irq { slot, seen, timeout_us } => {
+        Later::Sound { pcm } => crate::devices::sound::play(&pcm)
+            .map(|n| n as i64)
+            .map_err(|_| EIO),
+        Later::Irq {
+            slot,
+            seen,
+            timeout_us,
+        } => {
             let n = crate::devices::wait_irq(slot, seen, timeout_us);
             arm_watchdog();
             Ok(n as i64)
@@ -1464,7 +1775,9 @@ struct Segment<'a> {
 }
 
 fn rd<const N: usize>(b: &[u8], o: usize) -> Result<[u8; N], &'static str> {
-    b.get(o..o + N).and_then(|s| s.try_into().ok()).ok_or("truncated ELF")
+    b.get(o..o + N)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("truncated ELF")
 }
 fn u16_at(b: &[u8], o: usize) -> Result<u16, &'static str> {
     Ok(u16::from_le_bytes(rd(b, o)?))
@@ -1503,12 +1816,20 @@ fn elf_interp(elf: &[u8]) -> Option<&str> {
     None
 }
 
-fn parse_elf_at<'a>(elf: &'a [u8], linux: bool, bias: u64) -> Result<(u64, Vec<Segment<'a>>), &'static str> {
+fn parse_elf_at<'a>(
+    elf: &'a [u8],
+    linux: bool,
+    bias: u64,
+) -> Result<(u64, Vec<Segment<'a>>), &'static str> {
     if elf.len() < 64 || &elf[..4] != b"\x7fELF" {
         return Err("not an ELF file");
     }
     let kind = u16_at(elf, 16)?;
-    if elf[4] != 2 || elf[5] != 1 || !(kind == 2 || (linux && kind == 3)) || u16_at(elf, 18)? != 0x3E {
+    if elf[4] != 2
+        || elf[5] != 1
+        || !(kind == 2 || (linux && kind == 3))
+        || u16_at(elf, 18)? != 0x3E
+    {
         return Err("not a 64-bit little-endian x86-64 executable");
     }
     let entry = u64_at(elf, 24)?.checked_add(bias).ok_or("bad entry")?;
@@ -1527,7 +1848,9 @@ fn parse_elf_at<'a>(elf: &'a [u8], linux: bool, bias: u64) -> Result<(u64, Vec<S
         }
         let pflags = u32_at(elf, o + 4)?;
         let off = u64_at(elf, o + 8)? as usize;
-        let vaddr = u64_at(elf, o + 16)?.checked_add(bias).ok_or("bad segment")?;
+        let vaddr = u64_at(elf, o + 16)?
+            .checked_add(bias)
+            .ok_or("bad segment")?;
         let filesz = u64_at(elf, o + 32)?;
         let memsz = u64_at(elf, o + 40)?;
         let (w, x) = (pflags & 2 != 0, pflags & 1 != 0);
@@ -1544,19 +1867,40 @@ fn parse_elf_at<'a>(elf: &'a [u8], linux: bool, bias: u64) -> Result<(u64, Vec<S
         if vaddr < if linux { LINUX_LOAD_MIN } else { LOAD_MIN } || end > LOAD_MAX {
             return Err("segment outside the user load window");
         }
-        let data = elf.get(off..off.checked_add(filesz as usize).ok_or("bad segment")?).ok_or("segment beyond file")?;
+        let data = elf
+            .get(off..off.checked_add(filesz as usize).ok_or("bad segment")?)
+            .ok_or("segment beyond file")?;
         let end = (end + PAGE - 1) & !(PAGE - 1); // whole pages: no page is shared (W^X per page)
-        if segs.iter().any(|s: &Segment<'_>| vaddr < s.vaddr + ((s.memsz + PAGE - 1) & !(PAGE - 1)) && s.vaddr < end) {
+        if segs.iter().any(|s: &Segment<'_>| {
+            vaddr < s.vaddr + ((s.memsz + PAGE - 1) & !(PAGE - 1)) && s.vaddr < end
+        }) {
             return Err("overlapping segments");
         }
         total += memsz;
-        if segs.len() == MAX_SEGMENTS || total > if linux { MAX_LINUX_IMAGE_BYTES } else { MAX_IMAGE_BYTES } {
+        if segs.len() == MAX_SEGMENTS
+            || total
+                > if linux {
+                    MAX_LINUX_IMAGE_BYTES
+                } else {
+                    MAX_IMAGE_BYTES
+                }
+        {
             return Err("image too large");
         }
         let flags = USER | if w { WRITABLE } else { 0 } | if x { 0 } else { NO_EXECUTE };
-        segs.push(Segment { vaddr, memsz, data, flags, skip, offset: off as u64 });
+        segs.push(Segment {
+            vaddr,
+            memsz,
+            data,
+            flags,
+            skip,
+            offset: off as u64,
+        });
     }
-    if !segs.iter().any(|s| s.flags & NO_EXECUTE == 0 && entry >= s.vaddr && entry < s.vaddr + s.memsz) {
+    if !segs
+        .iter()
+        .any(|s| s.flags & NO_EXECUTE == 0 && entry >= s.vaddr && entry < s.vaddr + s.memsz)
+    {
         return Err("entry point is not in an executable segment");
     }
     Ok((entry, segs))
@@ -1601,17 +1945,38 @@ pub struct LinuxImage {
 
 /// Load a signed Linux ELF (and its loader from the runtime cell) into a new address space,
 /// with the start-up stack holding `argv` and `envp`. The same steps as starting a cell.
-pub fn linux_image(elf: &[u8], argv: &[String], envp: &[String]) -> Result<LinuxImage, &'static str> {
-    let bias = if elf_is_dyn(elf) { linux::PROGRAM_BIAS } else { 0 };
+pub fn linux_image(
+    elf: &[u8],
+    argv: &[String],
+    envp: &[String],
+) -> Result<LinuxImage, &'static str> {
+    let bias = if elf_is_dyn(elf) {
+        linux::PROGRAM_BIAS
+    } else {
+        0
+    };
     let (entry, segs) = parse_elf_at(elf, true, bias)?;
     let loader = match elf_interp(elf) {
-        Some(path) => Some(parse_elf_at(linux::runtime_file(path).ok_or("the Linux runtime has no such loader")?, true, linux::LOADER_BIAS)?),
+        Some(path) => Some(parse_elf_at(
+            linux::runtime_file(path).ok_or("the Linux runtime has no such loader")?,
+            true,
+            linux::LOADER_BIAS,
+        )?),
         None => None,
     };
     let phoff = u64_at(elf, 32)?;
     let phnum = u16_at(elf, 56)? as u64;
-    let phdr = segs.iter().find(|s| phoff >= s.offset - s.skip && phoff < s.offset - s.skip + s.data.len() as u64 + s.skip).map_or(0, |s| s.vaddr + (phoff - (s.offset - s.skip)));
-    let brk = segs.iter().map(|s| (s.vaddr + s.memsz + PAGE - 1) & !(PAGE - 1)).max().unwrap_or(LOAD_MIN);
+    let phdr = segs
+        .iter()
+        .find(|s| {
+            phoff >= s.offset - s.skip && phoff < s.offset - s.skip + s.data.len() as u64 + s.skip
+        })
+        .map_or(0, |s| s.vaddr + (phoff - (s.offset - s.skip)));
+    let brk = segs
+        .iter()
+        .map(|s| (s.vaddr + s.memsz + PAGE - 1) & !(PAGE - 1))
+        .max()
+        .unwrap_or(LOAD_MIN);
     let space = new_user_space()?;
     let mut code = Vec::new();
     let built: Result<u64, &'static str> = (|| {
@@ -1619,9 +1984,13 @@ pub fn linux_image(elf: &[u8], argv: &[String], envp: &[String]) -> Result<Linux
             let mut off = 0;
             while off < s.memsz {
                 let mut page = [0u8; PAGE as usize];
-                let (from, to) = (off.max(s.skip), (off + PAGE).min(s.skip + s.data.len() as u64));
+                let (from, to) = (
+                    off.max(s.skip),
+                    (off + PAGE).min(s.skip + s.data.len() as u64),
+                );
                 if from < to {
-                    page[(from - off) as usize..(to - off) as usize].copy_from_slice(&s.data[(from - s.skip) as usize..(to - s.skip) as usize]);
+                    page[(from - off) as usize..(to - off) as usize]
+                        .copy_from_slice(&s.data[(from - s.skip) as usize..(to - s.skip) as usize]);
                 }
                 map_fresh(space, s.vaddr + off, s.flags, &page)?;
                 off += PAGE;
@@ -1629,6 +1998,7 @@ pub fn linux_image(elf: &[u8], argv: &[String], envp: &[String]) -> Result<Linux
             if s.flags & NO_EXECUTE == 0 {
                 code.push((s.vaddr, s.vaddr + s.memsz));
             }
+            linux::note_file_pages(space, s.vaddr, s.vaddr + s.skip + s.data.len() as u64);
         }
         let slide = (random::u64() % (1 << 18)) * PAGE;
         let top = STACK_REGION + slide + (linux::STACK_PAGES_LINUX + 1) * PAGE;
@@ -1637,11 +2007,21 @@ pub fn linux_image(elf: &[u8], argv: &[String], envp: &[String]) -> Result<Linux
         }
         let a: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
         let e: Vec<&str> = envp.iter().map(|x| x.as_str()).collect();
-        let base = if loader.is_some() { linux::LOADER_BIAS } else { 0 };
+        let base = if loader.is_some() {
+            linux::LOADER_BIAS
+        } else {
+            0
+        };
         linux::initial_stack_with(space, top, &a, Some(&e), entry, phdr, phnum, base)
     })();
     match built {
-        Ok(sp) => Ok(LinuxImage { space, rip: loader.as_ref().map_or(entry, |l| l.0), rsp: sp, brk, code }),
+        Ok(sp) => Ok(LinuxImage {
+            space,
+            rip: loader.as_ref().map_or(entry, |l| l.0),
+            rsp: sp,
+            brk,
+            code,
+        }),
         Err(e) => {
             destroy(space);
             Err(e)
@@ -1679,7 +2059,8 @@ pub fn user_pages(space: Space) -> Vec<(u64, u64)> {
 
 /// Frames mapped by more than one process (after a Linux fork): how many map each. A frame
 /// that isn't here has one owner. Copy-on-write pages live here until one side writes.
-static SHARED: SpinLock<alloc::collections::BTreeMap<u64, u32>> = SpinLock::new(alloc::collections::BTreeMap::new());
+static SHARED: SpinLock<alloc::collections::BTreeMap<u64, u32>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
 
 /// One more process maps `frame`.
 pub fn share_frame(frame: u64) {
@@ -1800,7 +2181,13 @@ pub static STATS: SpinLock<(u64, u64, u64)> = SpinLock::new((0, 0, 0)); // (runs
 fn fault_reason(vector: u64, error: u64) -> String {
     let base = crate::interrupts::exception_name(vector);
     if vector == 14 {
-        let what = if error & 16 != 0 { "execute" } else if error & 2 != 0 { "write" } else { "read" };
+        let what = if error & 16 != 0 {
+            "execute"
+        } else if error & 2 != 0 {
+            "write"
+        } else {
+            "read"
+        };
         let why = if error & 32 != 0 {
             "protection-key violation"
         } else if error & 1 != 0 {
@@ -1841,11 +2228,18 @@ fn refused(name: &str, arg: u64, why: &'static str) -> Outcome {
 
 /// Load the app in cell `name` into a new process (not yet started).
 fn create(name: &str, arg: u64, persistent: bool) -> Result<u32, &'static str> {
-    create_with(name, arg, persistent, None, None)
+    create_with(name, arg, persistent, None, None, None)
 }
 
 /// `term`: run in a terminal window of (columns, rows) (Linux programs only).
-fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, term: Option<(u16, u16)>) -> Result<u32, &'static str> {
+fn create_with(
+    name: &str,
+    arg: u64,
+    persistent: bool,
+    input: Option<&[u8]>,
+    term: Option<(u16, u16)>,
+    secret: Option<&str>,
+) -> Result<u32, &'static str> {
     if PROCS.lock().len() >= MAX_PROCESSES {
         return Err("too many running apps");
     }
@@ -1862,7 +2256,8 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
     };
     let elf = match module {
         Some(_) => cells::read("wasm/app.elf").ok_or("the WebAssembly runtime cell is missing")?,
-        None => program_elf(name).ok_or("no such app (cell must contain a signed app.elf or app.wasm)")?,
+        None => program_elf(name)
+            .ok_or("no such app (cell must contain a signed app.elf or app.wasm)")?,
     };
     if module.map(|m| m.len() > MAX_WASM_BYTES).unwrap_or(false) {
         return Err("WebAssembly module too large");
@@ -1887,13 +2282,18 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
     if term.is_some() && !abi_linux {
         return Err("only Linux programs run in a terminal");
     }
-    let bias = if abi_linux && elf_is_dyn(elf) { linux::PROGRAM_BIAS } else { 0 };
+    let bias = if abi_linux && elf_is_dyn(elf) {
+        linux::PROGRAM_BIAS
+    } else {
+        0
+    };
     let (entry, segs) = parse_elf_at(elf, abi_linux, bias)?;
     // A dynamically linked Linux program names its loader; it comes from the signed runtime cell.
     let loader = if abi_linux {
         match elf_interp(elf) {
             Some(path) => {
-                let bytes = linux::runtime_file(path).ok_or("the Linux runtime has no such loader")?;
+                let bytes =
+                    linux::runtime_file(path).ok_or("the Linux runtime has no such loader")?;
                 Some(parse_elf_at(bytes, true, linux::LOADER_BIAS)?)
             }
             None => None,
@@ -1905,13 +2305,24 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
     let phdr_info = if abi_linux {
         let phoff = u64_at(elf, 32)?;
         let phnum = u16_at(elf, 56)? as u64;
-        let at = segs.iter().find(|s| phoff >= s.offset - s.skip && phoff < s.offset - s.skip + s.data.len() as u64 + s.skip).map(|s| s.vaddr + (phoff - (s.offset - s.skip)));
+        let at = segs
+            .iter()
+            .find(|s| {
+                phoff >= s.offset - s.skip
+                    && phoff < s.offset - s.skip + s.data.len() as u64 + s.skip
+            })
+            .map(|s| s.vaddr + (phoff - (s.offset - s.skip)));
         let _ = bias;
         Some((at.unwrap_or(0), phnum))
     } else {
         None
     };
-    let linux_brk = abi_linux.then(|| segs.iter().map(|s| (s.vaddr + s.memsz + PAGE - 1) & !(PAGE - 1)).max().unwrap_or(LOAD_MIN));
+    let linux_brk = abi_linux.then(|| {
+        segs.iter()
+            .map(|s| (s.vaddr + s.memsz + PAGE - 1) & !(PAGE - 1))
+            .max()
+            .unwrap_or(LOAD_MIN)
+    });
     let space = new_user_space()?;
     let built: Result<(u64, (u64, u64)), &'static str> = (|| {
         for s in segs.iter().chain(loader.iter().flat_map(|l| l.1.iter())) {
@@ -1919,17 +2330,28 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
             let mut off = 0;
             while off < s.memsz {
                 let mut page = [0u8; PAGE as usize];
-                let (from, to) = (off.max(s.skip), (off + PAGE).min(s.skip + s.data.len() as u64));
+                let (from, to) = (
+                    off.max(s.skip),
+                    (off + PAGE).min(s.skip + s.data.len() as u64),
+                );
                 if from < to {
-                    page[(from - off) as usize..(to - off) as usize].copy_from_slice(&s.data[(from - s.skip) as usize..(to - s.skip) as usize]);
+                    page[(from - off) as usize..(to - off) as usize]
+                        .copy_from_slice(&s.data[(from - s.skip) as usize..(to - s.skip) as usize]);
                 }
                 map_fresh(space, s.vaddr + off, s.flags, &page)?;
                 off += PAGE;
             }
+            if abi_linux {
+                linux::note_file_pages(space, s.vaddr, s.vaddr + s.skip + s.data.len() as u64);
+            }
         }
         // Stack: randomised top within a 1 GiB window; the page below the stack stays unmapped.
         let slide = (random::u64() % (1 << 18)) * PAGE;
-        let pages = if abi_linux { linux::STACK_PAGES_LINUX } else { STACK_PAGES };
+        let pages = if abi_linux {
+            linux::STACK_PAGES_LINUX
+        } else {
+            STACK_PAGES
+        };
         let top = STACK_REGION + slide + (pages + 1) * PAGE;
         for i in 1..=pages {
             map_fresh(space, top - i * PAGE, USER | WRITABLE | NO_EXECUTE, &[])?;
@@ -1938,7 +2360,8 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
         let mut module_at = (0, 0);
         if let Some(m) = module {
             let mut blob = Vec::new();
-            blob.try_reserve_exact(WASM_HEADER + m.len()).map_err(|_| "out of memory")?;
+            blob.try_reserve_exact(WASM_HEADER + m.len())
+                .map_err(|_| "out of memory")?;
             blob.extend_from_slice(b"NOVAWASM");
             blob.extend_from_slice(&fuel.to_le_bytes());
             let n = name.len().min(48);
@@ -1951,7 +2374,12 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
             let base = MODULE_REGION + (random::u64() % (1 << 18)) * PAGE;
             let mut off = 0;
             while off < blob.len() {
-                map_fresh(space, base + off as u64, USER | NO_EXECUTE, &blob[off..blob.len().min(off + PAGE as usize)])?;
+                map_fresh(
+                    space,
+                    base + off as u64,
+                    USER | NO_EXECUTE,
+                    &blob[off..blob.len().min(off + PAGE as usize)],
+                )?;
                 off += PAGE as usize;
             }
             module_at = (base, blob.len() as u64);
@@ -1960,7 +2388,12 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
             let base = MODULE_REGION + (random::u64() % (1 << 18)) * PAGE;
             let mut off = 0;
             while off < data.len() {
-                map_fresh(space, base + off as u64, USER | NO_EXECUTE, &data[off..data.len().min(off + PAGE as usize)])?;
+                map_fresh(
+                    space,
+                    base + off as u64,
+                    USER | NO_EXECUTE,
+                    &data[off..data.len().min(off + PAGE as usize)],
+                )?;
                 off += PAGE as usize;
             }
             module_at = (base, data.len() as u64);
@@ -1976,10 +2409,29 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
             let env = cells::read(&alloc::format!("{}/manifest.toml", name))
                 .and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "env", 1024))
                 .unwrap_or_default();
-            let env = linux::manifest_env(&env)?;
+            let mut env = linux::manifest_env(&env)?;
+            // The owner's secret for this cell (ADR-0025), if its manifest asks for one.
+            if let (Some(var), Some(v)) = (manifest_secret(name), secret) {
+                env.push(alloc::format!("{}={}", var, v));
+            }
             let env: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
-            let base = if loader.is_some() { linux::LOADER_BIAS } else { 0 };
-            let sp = linux::initial_stack(space, top, name, &args, term.is_some(), &env, entry, phdr, phnum, base)?;
+            let base = if loader.is_some() {
+                linux::LOADER_BIAS
+            } else {
+                0
+            };
+            let sp = linux::initial_stack(
+                space,
+                top,
+                name,
+                &args,
+                term.is_some(),
+                &env,
+                entry,
+                phdr,
+                phnum,
+                base,
+            )?;
             return Ok((sp + 8, module_at)); // ctx.rsp = top - 8 below → sp
         }
         Ok((top, module_at))
@@ -1995,9 +2447,22 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
     let ctx = if abi_linux {
         // With a loader, the loader runs first (and finds the program through AT_ENTRY).
         let rip = loader.as_ref().map_or(entry, |l| l.0);
-        Ctx { rip, rsp: stack_top - 8, rflags: 0x202, ..Default::default() }
+        Ctx {
+            rip,
+            rsp: stack_top - 8,
+            rflags: 0x202,
+            ..Default::default()
+        }
     } else {
-        Ctx { rip: entry, rsp: stack_top - 8, rdi: arg, rsi: module_at.0, rdx: module_at.1, rflags: 0x202, ..Default::default() }
+        Ctx {
+            rip: entry,
+            rsp: stack_top - 8,
+            rdi: arg,
+            rsi: module_at.0,
+            rdx: module_at.1,
+            rflags: 0x202,
+            ..Default::default()
+        }
     };
     PROCS.lock().push(Proc {
         pid,
@@ -2043,10 +2508,14 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
         linux: linux_brk.map(|b| {
             let mut l = linux::Linux::new(b);
             // Network hosts from the signed manifest (`net = "host:port ..."`, ADR-0022).
-            if let Some(list) = cells::read(&alloc::format!("{}/manifest.toml", name)).and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "net", 512)) {
+            if let Some(list) = cells::read(&alloc::format!("{}/manifest.toml", name))
+                .and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "net", 512))
+            {
                 l.set_net(&list);
             }
-            if let Some(grant) = cells::read(&alloc::format!("{}/manifest.toml", name)).and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "repo", 128)) {
+            if let Some(grant) = cells::read(&alloc::format!("{}/manifest.toml", name))
+                .and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "repo", 128))
+            {
                 l.set_repo(&grant);
             }
             for sg in segs.iter().chain(loader.iter().flat_map(|l| l.1.iter())) {
@@ -2061,11 +2530,31 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
         }),
     });
     if module.is_some() {
-        crate::klog!("app '{}' pid {} loaded: WebAssembly module {} bytes, fuel {}, caps [{}]", name, pid, module_at.1 - WASM_HEADER as u64, fuel, caps_list(caps));
+        crate::klog!(
+            "app '{}' pid {} loaded: WebAssembly module {} bytes, fuel {}, caps [{}]",
+            name,
+            pid,
+            module_at.1 - WASM_HEADER as u64,
+            fuel,
+            caps_list(caps)
+        );
     } else if module_at.1 != 0 {
-        crate::klog!("app '{}' pid {} loaded: entry {:#x}, input {} bytes, caps [{}]", name, pid, entry, module_at.1, caps_list(caps));
+        crate::klog!(
+            "app '{}' pid {} loaded: entry {:#x}, input {} bytes, caps [{}]",
+            name,
+            pid,
+            entry,
+            module_at.1,
+            caps_list(caps)
+        );
     } else {
-        crate::klog!("app '{}' pid {} loaded: entry {:#x}, caps [{}]", name, pid, entry, caps_list(caps));
+        crate::klog!(
+            "app '{}' pid {} loaded: entry {:#x}, caps [{}]",
+            name,
+            pid,
+            entry,
+            caps_list(caps)
+        );
     }
     Ok(pid)
 }
@@ -2085,15 +2574,39 @@ fn activate(pid: u32, event: Option<Event>) -> State {
         };
         // A terminal session: a turn of TERM_TURN_US, resuming where it parked.
         let parked = linux::begin_turn(p);
-        let turn_end = if p.linux.as_ref().is_some_and(|l| l.terminal()) && !linux::TURNS_OFF.load(Ordering::Relaxed) { time::now_us() + linux::TERM_TURN_US } else { 0 };
-        (p.space, p.ctx, &*p.fx as *const Fx as u64, p.wait_buf, p.pkru, p.linux.as_ref().map(|l| l.fs_base()), p.budget_us, parked, turn_end)
+        let turn_end = if p.linux.as_ref().is_some_and(|l| l.terminal())
+            && !linux::TURNS_OFF.load(Ordering::Relaxed)
+        {
+            time::now_us() + linux::TERM_TURN_US
+        } else {
+            0
+        };
+        (
+            p.space,
+            p.ctx,
+            &*p.fx as *const Fx as u64,
+            p.wait_buf,
+            p.pkru,
+            p.linux.as_ref().map(|l| l.fs_base()),
+            p.budget_us,
+            parked,
+            turn_end,
+        )
     };
     let outer_linux = CUR_LINUX.load(Ordering::Relaxed);
     let outer_fs = arch::rdmsr(MSR_FS_BASE); // a nested driver must not keep a Linux task's TLS
-    // Protection-key rights are per process (the outer task's are put back afterwards).
+                                             // Protection-key rights are per process (the outer task's are put back afterwards).
     let outer_pkru = arch::rdpkru();
     let outer = CUR_PID.load(Ordering::Relaxed);
-    let outer_space = if outer != 0 { PROCS.lock().iter().find(|p| p.pid == outer).map(|p| p.space) } else { None };
+    let outer_space = if outer != 0 {
+        PROCS
+            .lock()
+            .iter()
+            .find(|p| p.pid == outer)
+            .map(|p| p.space)
+    } else {
+        None
+    };
     let saved_running = RUNNING.load(Ordering::Relaxed);
     let saved_rsp = SAVED_RSP.load(Ordering::Relaxed);
     let saved_deadline = DEADLINE_US.load(Ordering::Relaxed);
@@ -2159,7 +2672,11 @@ fn activate(pid: u32, event: Option<Event>) -> State {
                     }
                 }
                 // A Linux thread gave up the CPU: pick the next one of this process.
-                let mut out = if resume_parked { None } else { Some(SWITCH_CTX) };
+                let mut out = if resume_parked {
+                    None
+                } else {
+                    Some(SWITCH_CTX)
+                };
                 resume_parked = false;
                 // Copies into the program's memory (a signal frame for the next thread) go
                 // through its own page tables: the running process's now (a child process
@@ -2181,7 +2698,12 @@ fn activate(pid: u32, event: Option<Event>) -> State {
                         None => linux::Next::Deadlock,
                     };
                     match next {
-                        linux::Next::Run { ctx: c, fs_base, switch_at, space: sp } => {
+                        linux::Next::Run {
+                            ctx: c,
+                            fs_base,
+                            switch_at,
+                            space: sp,
+                        } => {
                             ctx = c;
                             fs = fs_base;
                             space = sp; // a thread of another process of the family
@@ -2247,7 +2769,11 @@ fn activate(pid: u32, event: Option<Event>) -> State {
         }
         r
     };
-    let state = if result == RESULT_WAIT { State::Waiting } else { finish(pid, result) };
+    let state = if result == RESULT_WAIT {
+        State::Waiting
+    } else {
+        finish(pid, result)
+    };
     if outer != 0 {
         arm_watchdog();
     } else {
@@ -2259,12 +2785,16 @@ fn activate(pid: u32, event: Option<Event>) -> State {
 /// Start a driver *service*: a persistent driver cell holding one device grant, run until
 /// it first waits for a request. May be called from inside another task's system call
 /// (restarting a crashed disk driver mid-request). Returns its pid.
-pub fn start_driver(name: &str, input: &[u8], grant: crate::devices::DeviceGrant) -> Result<u32, String> {
+pub fn start_driver(
+    name: &str,
+    input: &[u8],
+    grant: crate::devices::DeviceGrant,
+) -> Result<u32, String> {
     if NESTED_DRIVER.load(Ordering::Relaxed) {
         crate::devices::release(grant);
         return Err(String::from("a driver can't start another driver"));
     }
-    let pid = match create_with(name, 0, true, Some(input), None) {
+    let pid = match create_with(name, 0, true, Some(input), None, None) {
         Ok(p) => p,
         Err(e) => {
             crate::devices::release(grant);
@@ -2304,7 +2834,11 @@ pub fn call_driver(pid: u32, ev: Event) -> State {
     if NESTED_DRIVER.load(Ordering::Relaxed) {
         return State::Ended(refused("?", 0, "a driver can't call a driver"));
     }
-    if !PROCS.lock().iter().any(|p| p.pid == pid && p.device.is_some()) {
+    if !PROCS
+        .lock()
+        .iter()
+        .any(|p| p.pid == pid && p.device.is_some())
+    {
         return State::Ended(refused("?", 0, "no such driver"));
     }
     driver_activate(pid, Some(ev))
@@ -2312,22 +2846,39 @@ pub fn call_driver(pid: u32, ev: Event) -> State {
 
 /// Where a driver service's requests and data go (physical pages; kernel use only).
 pub fn driver_mailbox(pid: u32) -> Option<(u64, Vec<u64>)> {
-    PROCS.lock().iter().find(|p| p.pid == pid).and_then(|p| p.mailbox.clone())
+    PROCS
+        .lock()
+        .iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.mailbox.clone())
 }
 
 /// A display driver's surface pages (physical; kernel use only).
 pub fn driver_surface(pid: u32) -> Vec<u64> {
-    PROCS.lock().iter().find(|p| p.pid == pid).map(|p| p.surface.clone()).unwrap_or_default()
+    PROCS
+        .lock()
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.surface.clone())
+        .unwrap_or_default()
 }
 
 /// The interrupt slot routed to a driver service's device, if any.
 pub fn driver_irq(pid: u32) -> Option<usize> {
-    PROCS.lock().iter().find(|p| p.pid == pid).and_then(|p| p.device.as_ref().and_then(crate::devices::irq_slot))
+    PROCS
+        .lock()
+        .iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.device.as_ref().and_then(crate::devices::irq_slot))
 }
 
 /// Stop a driver service (its device is stopped and fenced by `finish`).
 pub fn stop_driver(pid: u32) {
-    if PROCS.lock().iter().any(|p| p.pid == pid && p.device.is_some()) {
+    if PROCS
+        .lock()
+        .iter()
+        .any(|p| p.pid == pid && p.device.is_some())
+    {
         finish(pid, RESULT_EXIT);
     }
 }
@@ -2336,7 +2887,10 @@ pub fn stop_driver(pid: u32) {
 fn finish(pid: u32, result: u64) -> State {
     let Some(p) = ({
         let mut procs = PROCS.lock();
-        procs.iter().position(|p| p.pid == pid).map(|i| procs.remove(i))
+        procs
+            .iter()
+            .position(|p| p.pid == pid)
+            .map(|i| procs.remove(i))
     }) else {
         return State::Ended(refused("?", 0, "no such process"));
     };
@@ -2376,16 +2930,30 @@ fn finish(pid: u32, result: u64) -> State {
         RESULT_DEADLOCK => {
             st.2 += 1;
             let who = p.exit_message.take().unwrap_or_default();
-            Ending::Killed { reason: alloc::format!("deadlock: every thread waits for another, with no timeout ({})", who), rip: 0, addr: 0 }
+            Ending::Killed {
+                reason: alloc::format!(
+                    "deadlock: every thread waits for another, with no timeout ({})",
+                    who
+                ),
+                rip: 0,
+                addr: 0,
+            }
         }
         RESULT_WATCHDOG => {
             st.2 += 1;
-            Ending::Killed { reason: alloc::format!("watchdog: exceeded {} ms CPU budget", p.budget_us / 1000), rip: 0, addr: 0 }
+            Ending::Killed {
+                reason: alloc::format!("watchdog: exceeded {} ms CPU budget", p.budget_us / 1000),
+                rip: 0,
+                addr: 0,
+            }
         }
         _ => {
             st.2 += 1;
             Ending::Killed {
-                reason: fault_reason(KILL_VECTOR.load(Ordering::Relaxed), KILL_ERROR.load(Ordering::Relaxed)),
+                reason: fault_reason(
+                    KILL_VECTOR.load(Ordering::Relaxed),
+                    KILL_ERROR.load(Ordering::Relaxed),
+                ),
                 rip: KILL_RIP.load(Ordering::Relaxed),
                 addr: KILL_ADDR.load(Ordering::Relaxed),
             }
@@ -2415,7 +2983,14 @@ fn finish(pid: u32, result: u64) -> State {
             None => crate::klog!("app '{}' pid {} exited with {}", out.app, pid, c),
         },
         Ending::Killed { reason, rip, addr } => {
-            crate::klog!("app '{}' pid {} STOPPED: {} at rip {:#x} addr {:#x}; kernel unaffected", out.app, pid, reason, rip, addr)
+            crate::klog!(
+                "app '{}' pid {} STOPPED: {} at rip {:#x} addr {:#x}; kernel unaffected",
+                out.app,
+                pid,
+                reason,
+                rip,
+                addr
+            )
         }
         Ending::Refused(r) => crate::klog!("app '{}' refused: {}", out.app, r),
     }
@@ -2449,7 +3024,7 @@ pub fn run_with_input(name: &str, arg: u64, input: &[u8]) -> Outcome {
     if RUNNING.load(Ordering::Relaxed) {
         return refused(name, arg, "another task is running");
     }
-    let pid = match create_with(name, arg, false, Some(input), None) {
+    let pid = match create_with(name, arg, false, Some(input), None, None) {
         Ok(p) => p,
         Err(e) => return refused(name, arg, e),
     };
@@ -2468,7 +3043,7 @@ pub fn run_with_volume(name: &str, input: &[u8], grant: crate::storage::Grant) -
     if RUNNING.load(Ordering::Relaxed) {
         return refused(name, 0, "another task is running");
     }
-    let pid = match create_with(name, grant.bytes(), false, Some(input), None) {
+    let pid = match create_with(name, grant.bytes(), false, Some(input), None, None) {
         Ok(p) => p,
         Err(e) => return refused(name, 0, e),
     };
@@ -2490,7 +3065,7 @@ pub fn run_with_device(name: &str, input: &[u8], grant: crate::devices::DeviceGr
         crate::devices::release(grant);
         return refused(name, 0, "another task is running");
     }
-    let pid = match create_with(name, 0, false, Some(input), None) {
+    let pid = match create_with(name, 0, false, Some(input), None, None) {
         Ok(p) => p,
         Err(e) => {
             crate::devices::release(grant);
@@ -2516,8 +3091,19 @@ pub fn run_with_device(name: &str, input: &[u8], grant: crate::devices::DeviceGr
 /// Result of compiling Lumen source on this machine.
 pub enum Compiled {
     /// (app name to launch or run, title, capabilities, windowed)
-    Ok { name: String, title: String, caps: String, windowed: bool, wasm_bytes: usize, us: u64 },
-    Err { line: u32, col: u32, msg: String },
+    Ok {
+        name: String,
+        title: String,
+        caps: String,
+        windowed: bool,
+        wasm_bytes: usize,
+        us: u64,
+    },
+    Err {
+        line: u32,
+        col: u32,
+        msg: String,
+    },
 }
 
 /// Compile Lumen source with the sandboxed compiler (the `lumenc` cell: no capability except
@@ -2540,8 +3126,13 @@ pub const STUDIO_NS: &str = "nova.studio";
 /// Rebuild the saved local apps (at boot, once storage is up). Returns how many.
 pub fn restore_local_apps() -> usize {
     let mut n = 0;
-    for (title, _) in crate::storage::list(STUDIO_NS).into_iter().take(MAX_LOCAL_APPS) {
-        let Some(src) = crate::storage::get(STUDIO_NS, &title) else { continue };
+    for (title, _) in crate::storage::list(STUDIO_NS)
+        .into_iter()
+        .take(MAX_LOCAL_APPS)
+    {
+        let Some(src) = crate::storage::get(STUDIO_NS, &title) else {
+            continue;
+        };
         if let Ok(text) = core::str::from_utf8(&src) {
             if matches!(compile_lumen_quiet(text), Compiled::Ok { .. }) {
                 n += 1;
@@ -2553,18 +3144,34 @@ pub fn restore_local_apps() -> usize {
 
 /// Local apps currently registered: (name, title).
 pub fn local_apps() -> Vec<(String, String)> {
-    LOCAL_APPS.lock().iter().map(|a| (a.name.clone(), a.title.clone())).collect()
+    LOCAL_APPS
+        .lock()
+        .iter()
+        .map(|a| (a.name.clone(), a.title.clone()))
+        .collect()
 }
 
 fn compile_lumen_quiet(source: &str) -> Compiled {
     let t0 = time::now_us();
     let o = run_with_input("lumenc", 0, source.as_bytes());
     let us = time::now_us() - t0;
-    let bad = |msg: String| Compiled::Err { line: 0, col: 0, msg };
+    let bad = |msg: String| Compiled::Err {
+        line: 0,
+        col: 0,
+        msg,
+    };
     match &o.ending {
         Ending::Exited(0) => {}
-        Ending::Exited(c) => return bad(alloc::format!("the compiler stopped (exit {}): {}", c, o.message.clone().unwrap_or_default())),
-        Ending::Killed { reason, .. } => return bad(alloc::format!("the compiler was stopped: {}", reason)),
+        Ending::Exited(c) => {
+            return bad(alloc::format!(
+                "the compiler stopped (exit {}): {}",
+                c,
+                o.message.clone().unwrap_or_default()
+            ))
+        }
+        Ending::Killed { reason, .. } => {
+            return bad(alloc::format!("the compiler was stopped: {}", reason))
+        }
         Ending::Refused(r) => return bad(alloc::format!("the compiler could not start: {}", r)),
     }
     // Output: "OK\n<title>\n<caps>\n<w|p>\n" + wasm, or "ERR\n<line>\n<col>\n<message>".
@@ -2572,7 +3179,9 @@ fn compile_lumen_quiet(source: &str) -> Compiled {
     let mut fields = Vec::new();
     let mut at = 0;
     for _ in 0..4 {
-        let Some(n) = out[at..].iter().position(|&b| b == b'\n') else { break };
+        let Some(n) = out[at..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
         fields.push(String::from_utf8_lossy(&out[at..at + n]).into_owned());
         at += n + 1;
     }
@@ -2581,12 +3190,23 @@ fn compile_lumen_quiet(source: &str) -> Compiled {
             let wasm = out[at..].to_vec();
             let n = wasm.len();
             let name = register_local(&fields[1], &fields[2], wasm);
-            Compiled::Ok { name, title: fields[1].clone(), caps: fields[2].clone(), windowed: fields[3] == "w", wasm_bytes: n, us }
+            Compiled::Ok {
+                name,
+                title: fields[1].clone(),
+                caps: fields[2].clone(),
+                windowed: fields[3] == "w",
+                wasm_bytes: n,
+                us,
+            }
         }
         Some("ERR") if fields.len() >= 3 => Compiled::Err {
             line: fields[1].parse().unwrap_or(0),
             col: fields[2].parse().unwrap_or(0),
-            msg: String::from_utf8_lossy(&out[at..]).chars().filter(|c| !c.is_control()).take(200).collect(),
+            msg: String::from_utf8_lossy(&out[at..])
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect(),
         },
         _ => bad(String::from("the compiler returned nothing usable")),
     }
@@ -2627,11 +3247,25 @@ pub fn terminal_turns_off() -> bool {
 }
 
 /// Start a Linux program in a terminal of `cols` x `rows`; it runs its first turn.
-pub fn spawn_terminal(name: &str, cols: u16, rows: u16) -> Result<(u32, State), Outcome> {
+pub fn spawn_terminal(
+    name: &str,
+    cols: u16,
+    rows: u16,
+    secret: Option<&str>,
+) -> Result<(u32, State), Outcome> {
     if RUNNING.load(Ordering::Relaxed) {
         return Err(refused(name, 0, "another task is running"));
     }
-    let pid = create_with(name, 0, false, None, Some((cols.clamp(2, 400), rows.clamp(2, 200)))).map_err(|e| refused(name, 0, e))?;
+    seed_home(name);
+    let pid = create_with(
+        name,
+        0,
+        false,
+        None,
+        Some((cols.clamp(2, 400), rows.clamp(2, 200))),
+        secret,
+    )
+    .map_err(|e| refused(name, 0, e))?;
     Ok((pid, activate(pid, None)))
 }
 
@@ -2642,7 +3276,11 @@ pub fn term_turn(pid: u32) -> Option<State> {
         return None;
     }
     let now = time::now_us();
-    let wants = PROCS.lock().iter().find(|p| p.pid == pid).map(|p| linux::wants_turn(p, now));
+    let wants = PROCS
+        .lock()
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| linux::wants_turn(p, now));
     match wants {
         None => Some(State::Ended(gone_outcome())),
         Some(false) => None,
@@ -2657,7 +3295,12 @@ pub fn term_input(pid: u32, bytes: &[u8]) {
 }
 
 pub fn term_output(pid: u32, max: usize) -> Vec<u8> {
-    PROCS.lock().iter_mut().find(|p| p.pid == pid).map(|p| linux::tty_output(p, max)).unwrap_or_default()
+    PROCS
+        .lock()
+        .iter_mut()
+        .find(|p| p.pid == pid)
+        .map(|p| linux::tty_output(p, max))
+        .unwrap_or_default()
 }
 
 pub fn term_resize(pid: u32, cols: u16, rows: u16) {
@@ -2666,9 +3309,27 @@ pub fn term_resize(pid: u32, cols: u16, rows: u16) {
     }
 }
 
+/// The store namespace of a Linux app's home folder.
+pub fn linux_folder(cell: &str) -> String {
+    linux::folder(cell)
+}
+
+/// A Linux program's threads and their waits (agent `lx-state`).
+pub fn linux_state(pid: u32) -> Option<String> {
+    PROCS
+        .lock()
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(linux::describe_state)
+}
+
 /// (foreground process group, raw mode, echo).
 pub fn term_info(pid: u32) -> Option<(u32, bool, bool)> {
-    PROCS.lock().iter().find(|p| p.pid == pid).and_then(linux::tty_info)
+    PROCS
+        .lock()
+        .iter()
+        .find(|p| p.pid == pid)
+        .and_then(linux::tty_info)
 }
 
 /// The app's current UI description and its version (bumps on every update).
@@ -2733,7 +3394,11 @@ pub fn supervisor_probes() -> Result<[(&'static str, bool, bool); 3], &'static s
     Ok([
         ("kernel reads user memory (SMAP)", true, smap_read),
         ("kernel executes user code (SMEP)", true, smep_exec),
-        ("kernel reads user memory in stac window (control)", false, window_read),
+        (
+            "kernel reads user memory in stac window (control)",
+            false,
+            window_read,
+        ),
     ])
 }
 
@@ -2767,13 +3432,34 @@ pub fn loader_self_test() -> Result<usize, &'static str> {
     let rwx = 7;
     let k = 0xffff_ffff_8000_0000u64;
     let cases: [(&str, Vec<u8>); 7] = [
-        ("writable+executable segment", elf(&[(rwx, LOAD_MIN, 0, PAGE)], LOAD_MIN)),
+        (
+            "writable+executable segment",
+            elf(&[(rwx, LOAD_MIN, 0, PAGE)], LOAD_MIN),
+        ),
         ("segment in kernel space", elf(&[(rx, k, 0, PAGE)], k)),
         ("segment below load window", elf(&[(rx, 0, 0, PAGE)], 0)),
-        ("entry outside executable code", elf(&[(rx, LOAD_MIN, 0, PAGE), (rw, LOAD_MIN + PAGE, 0, PAGE)], LOAD_MIN + PAGE)),
-        ("overlapping segments", elf(&[(rx, LOAD_MIN, 0, 2 * PAGE), (rw, LOAD_MIN + PAGE, 0, PAGE)], LOAD_MIN)),
-        ("address-space wrap", elf(&[(rx, LOAD_MIN, 0, u64::MAX - PAGE)], LOAD_MIN)),
-        ("file data beyond end of file", elf(&[(rx, LOAD_MIN, 1 << 20, 1 << 20)], LOAD_MIN)),
+        (
+            "entry outside executable code",
+            elf(
+                &[(rx, LOAD_MIN, 0, PAGE), (rw, LOAD_MIN + PAGE, 0, PAGE)],
+                LOAD_MIN + PAGE,
+            ),
+        ),
+        (
+            "overlapping segments",
+            elf(
+                &[(rx, LOAD_MIN, 0, 2 * PAGE), (rw, LOAD_MIN + PAGE, 0, PAGE)],
+                LOAD_MIN,
+            ),
+        ),
+        (
+            "address-space wrap",
+            elf(&[(rx, LOAD_MIN, 0, u64::MAX - PAGE)], LOAD_MIN),
+        ),
+        (
+            "file data beyond end of file",
+            elf(&[(rx, LOAD_MIN, 1 << 20, 1 << 20)], LOAD_MIN),
+        ),
     ];
     for (_, bytes) in &cases {
         if parse_elf(bytes, false).is_ok() {

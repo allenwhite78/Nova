@@ -76,7 +76,12 @@ pub const OBSERVE: u8 = 1;
 pub const CONTROL: u8 = 2;
 pub const POWER: u8 = 4;
 pub const DEBUG: u8 = 8;
-const ALL_CAPS: [(u8, &str); 4] = [(OBSERVE, "observe"), (CONTROL, "control"), (POWER, "power"), (DEBUG, "debug")];
+const ALL_CAPS: [(u8, &str); 4] = [
+    (OBSERVE, "observe"),
+    (CONTROL, "control"),
+    (POWER, "power"),
+    (DEBUG, "debug"),
+];
 
 fn caps_parse(s: &str) -> Option<u8> {
     let mut m = 0;
@@ -87,12 +92,20 @@ fn caps_parse(s: &str) -> Option<u8> {
 }
 
 pub fn caps_names(m: u8) -> String {
-    let v: Vec<&str> = ALL_CAPS.iter().filter(|(b, _)| m & b != 0).map(|(_, n)| *n).collect();
+    let v: Vec<&str> = ALL_CAPS
+        .iter()
+        .filter(|(b, _)| m & b != 0)
+        .map(|(_, n)| *n)
+        .collect();
     v.join("+")
 }
 
 fn cap_name(c: u8) -> &'static str {
-    ALL_CAPS.iter().find(|(b, _)| *b == c).map(|(_, n)| *n).unwrap_or("public")
+    ALL_CAPS
+        .iter()
+        .find(|(b, _)| *b == c)
+        .map(|(_, n)| *n)
+        .unwrap_or("public")
 }
 
 const COMMAND_TABLE: &[(&str, u8, &str)] = &[
@@ -114,6 +127,8 @@ const COMMAND_TABLE: &[(&str, u8, &str)] = &[
     ("lumen <source>", CONTROL, "compile a Lumen program (newlines as \\n) on NOVA and launch it as a LOCAL app; errors come back with line and column"),
     ("disks", OBSERVE, "disks and partitions (with the OS that owns each), free space, and the NOVA store"),
     ("disk-plan <disk> [MiB]", OBSERVE, "what NOVA would do to make room for itself on a disk (nothing is written); returns a fingerprint"),
+    ("install-plan <disk> [store MiB]", OBSERVE, "what installing NOVA on a disk would do: its own boot partition (the signed image) and its store, in unallocated space only; nothing is written"),
+    ("install <disk> <fingerprint> [store MiB]", CONTROL, "carry out an install plan: add NOVA's boot partition and store in unallocated space, write and read back the signed boot image"),
     ("disk-create <disk> <fingerprint> [MiB]", CONTROL, "carry out a plan: add NOVA's partition in unallocated space only, format and mount the store"),
     ("store", OBSERVE, "the NOVA store: size, objects, use"),
     ("volumes", OBSERVE, "other systems' file systems NOVA can read (FAT, exFAT, NTFS, ext, HFS+, APFS): read-only"),
@@ -135,6 +150,7 @@ const COMMAND_TABLE: &[(&str, u8, &str)] = &[
     ("repo-export", DEBUG, "repo-export <repo>: every object (hex) and branch, to rebuild the repository with git"),
     ("repo-tamper", DEBUG, "fault injection: repo-tamper <repo> <commit|object prefix> flips a byte of a stored object"),
     ("net", OBSERVE, "the network: card, the sandboxed network service (driver + TCP/IP), address from DHCP, router, name server, traffic, crashes and restarts"),
+    ("net-set", CONTROL, "net-set dhcp | net-set static <address>/<prefix> <router> <name server>: the owner's network settings, applied then kept on the store (a refused one changes nothing)"),
     ("net-fetch", DEBUG, "net-fetch <host> <port> <path>: plain HTTP GET through the network service (diagnostics and tests); returns the response"),
     ("net-crash", DEBUG, "fault injection: the network service crashes on its next request; NOVA restarts it"),
     ("sound", OBSERVE, "the sound output: controller, codec, the sandboxed driver, whether it is playing, clips played, crashes and restarts"),
@@ -143,12 +159,14 @@ const COMMAND_TABLE: &[(&str, u8, &str)] = &[
     ("cpu", OBSERVE, "the processor's features in plain words, whether this CPU has each, and what NOVA uses it for"),
     ("usb", OBSERVE, "USB devices plugged in: name, kind, port, speed, whether a new keyboard is still waiting for its code, keystrokes held and delivered, and recent plug/unplug events"),
     ("threads", OBSERVE, "Linux program threads: time slice, limit, timer preemptions since boot"),
+    ("lx-state <pid>", OBSERVE, "a parked Linux program: what each thread waits for, and its latest system calls"),
     ("usb-crash", DEBUG, "fault injection: the USB driver crashes the next time its controller interrupts; NOVA restarts it and re-reads the devices"),
     ("blk-crash", DEBUG, "fault injection: the disk driver crashes in the middle of the next disk request; NOVA should restart it and replay the request"),
     ("dma-after-crash", DEBUG, "a driver starts a DMA into its buffer and crashes; reports whether the device still wrote into the freed memory"),
     ("dma-attack", DEBUG, "a hostile driver points its device's DMA engine at a kernel secret; reports what it got and what the IOMMU recorded"),
     ("vol-probe <volume>", DEBUG, "the reader attacks the bounds of its own read grant; returns what the kernel answered"),
     ("disk-read <disk> <lba>", DEBUG, "one raw sector, as hex"),
+    ("store-read <cell> <file>", DEBUG, "a file in a Linux app's home folder (for tests; never secrets: the app's own files only)"),
     ("store-test", DEBUG, "write, read, overwrite, delete and compact test objects in the store, and check each step"),
     ("do <phrase>", CONTROL, "carry out the best action for a plain-language phrase, e.g. 'open notes', 'dark mode'"),
     ("launch <app> [arg]", CONTROL, "open an app in a window (user-space apps get the optional argument)"),
@@ -169,7 +187,10 @@ const COMMAND_TABLE: &[(&str, u8, &str)] = &[
 ];
 
 fn required_cap(cmd: &str) -> Option<u8> {
-    COMMAND_TABLE.iter().find(|(c, _, _)| c.split(' ').next() == Some(cmd)).map(|(_, cap, _)| *cap)
+    COMMAND_TABLE
+        .iter()
+        .find(|(c, _, _)| c.split(' ').next() == Some(cmd))
+        .map(|(_, cap, _)| *cap)
 }
 
 // ---- session and audit state ----------------------------------------------------------
@@ -213,17 +234,47 @@ const AUDIT_MAX: usize = 256;
 static AUDIT: SpinLock<Vec<AuditEntry>> = SpinLock::new(Vec::new());
 static AUDIT_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// What the audit log keeps of a command: typed text (keys sent to a window, which may be a
+/// password or an API key) is reduced to its length.
+fn audit_text(command: &str) -> String {
+    let mut parts = command.splitn(3, ' ');
+    let (verb, win, rest) = (parts.next().unwrap_or(""), parts.next(), parts.next());
+    match (verb, win, rest) {
+        ("term-send" | "type", Some(w), Some(t)) => {
+            format!("{} {} [{} characters]", verb, w, t.chars().count())
+        }
+        _ => String::from(command),
+    }
+}
+
 fn audit(session: u64, caps: u8, command: &str, outcome: &'static str) {
-    let mut cmd: String = command.chars().filter(|c| !c.is_control()).take(80).collect();
+    let command = &audit_text(command);
+    let mut cmd: String = command
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
     if command.len() > 80 {
         cmd.push('…');
     }
-    crate::klog!("audit: session {} [{}] {} -> {}", session, caps_names(caps), cmd, outcome);
+    crate::klog!(
+        "audit: session {} [{}] {} -> {}",
+        session,
+        caps_names(caps),
+        cmd,
+        outcome
+    );
     let mut a = AUDIT.lock();
     if a.len() == AUDIT_MAX {
         a.remove(0);
     }
-    a.push(AuditEntry { at_us: time::now_us(), session, caps, command: cmd, outcome });
+    a.push(AuditEntry {
+        at_us: time::now_us(),
+        session,
+        caps,
+        command: cmd,
+        outcome,
+    });
     AUDIT_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -248,7 +299,11 @@ pub fn active_until_ms() -> Option<u64> {
         return None;
     }
     let until = (s.last_active_us + ACTIVE_WINDOW_US) / 1000;
-    if until > time::now_us() / 1000 { Some(until + 1) } else { None }
+    if until > time::now_us() / 1000 {
+        Some(until + 1)
+    } else {
+        None
+    }
 }
 
 /// The caps of the most recent authorised request, if an agent is active right now.
@@ -270,7 +325,10 @@ pub struct Port {
 
 impl Port {
     pub const fn new() -> Self {
-        Self { line: Vec::new(), overlong: false }
+        Self {
+            line: Vec::new(),
+            overlong: false,
+        }
     }
 
     pub fn announce(&self) {
@@ -278,7 +336,11 @@ impl Port {
             "NOVA-AGENT READY protocol={} version={} auth={}\n",
             PROTOCOL,
             crate::VERSION,
-            if key_provisioned() { "hmac-sha512" } else { "locked" }
+            if key_provisioned() {
+                "hmac-sha512"
+            } else {
+                "locked"
+            }
         ));
     }
 
@@ -349,7 +411,14 @@ fn handle(line: &str) -> Result<String, String> {
         "help" => {
             let items: Vec<String> = COMMAND_TABLE
                 .iter()
-                .map(|(c, cap, d)| format!("{{\"command\":{},\"capability\":{},\"summary\":{}}}", q(c), q(cap_name(*cap)), q(d)))
+                .map(|(c, cap, d)| {
+                    format!(
+                        "{{\"command\":{},\"capability\":{},\"summary\":{}}}",
+                        q(c),
+                        q(cap_name(*cap)),
+                        q(d)
+                    )
+                })
                 .collect();
             Ok(format!(
                 "{{\"protocol\":{},\"auth\":{},\"request_format\":\"req <seq> <caps> <mac> <command>\",\"commands\":[{}]}}",
@@ -358,13 +427,19 @@ fn handle(line: &str) -> Result<String, String> {
                 items.join(",")
             ))
         }
-        "ping" => Ok(format!("{{\"pong\":true,\"uptime_us\":{}}}", time::now_us())),
+        "ping" => Ok(format!(
+            "{{\"pong\":true,\"uptime_us\":{}}}",
+            time::now_us()
+        )),
         "hello" => hello(),
         "req" => authenticated(rest),
         _ => {
             if required_cap(cmd).is_some() {
                 audit(0, 0, line, "denied: unauthenticated");
-                Err(format!("authentication required: use hello, then req (command '{}')", cmd))
+                Err(format!(
+                    "authentication required: use hello, then req (command '{}')",
+                    cmd
+                ))
             } else {
                 Err(format!("unknown command: {} (try help)", cmd))
             }
@@ -427,12 +502,17 @@ fn authenticated(rest: &str) -> Result<String, String> {
         if now < s.locked_until_us {
             drop(s);
             audit(session, 0, command, "denied: locked out");
-            return Err(format!("locked out after repeated authentication failures; retry in {} ms", (s_locked_left(now)) / 1000));
+            return Err(format!(
+                "locked out after repeated authentication failures; retry in {} ms",
+                (s_locked_left(now)) / 1000
+            ));
         }
         let Some(nonce) = s.nonce else {
             return Err("no session: send hello first".into());
         };
-        let seq: u64 = seq.parse().map_err(|_| String::from("bad sequence number"))?;
+        let seq: u64 = seq
+            .parse()
+            .map_err(|_| String::from("bad sequence number"))?;
         let caps = caps_parse(caps_s).ok_or_else(|| String::from("unknown capability"))?;
         let mut mac = [0u8; 64];
         let want = request_mac(&s.key.unwrap(), &nonce, seq, caps_s, command);
@@ -467,7 +547,11 @@ fn authenticated(rest: &str) -> Result<String, String> {
     };
     if need != PUBLIC && caps & need == 0 {
         audit(session, caps, command, "denied: missing capability");
-        return Err(format!("permission denied: '{}' needs the '{}' capability", cmd, cap_name(need)));
+        return Err(format!(
+            "permission denied: '{}' needs the '{}' capability",
+            cmd,
+            cap_name(need)
+        ));
     }
     let was_active = active().is_some();
     {
@@ -482,7 +566,12 @@ fn authenticated(rest: &str) -> Result<String, String> {
     }
     ui::set_agent(Some(caps_names(caps)));
     // Audit before running: a command that halts the machine is still recorded.
-    audit(session, caps, command, if need == OBSERVE { "ok" } else { "granted" });
+    audit(
+        session,
+        caps,
+        command,
+        if need == OBSERVE { "ok" } else { "granted" },
+    );
     execute(cmd, arg)
 }
 
@@ -992,6 +1081,38 @@ fn execute(cmd: &str, arg: &str) -> Result<String, String> {
             let preview: String = String::from_utf8_lossy(&head).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
             Ok(format!("{{\"volume\":{},\"path\":{},\"size\":{},\"sha512\":\"{}\",\"us\":{},\"text\":{}}}", q(id), q(path.trim()), size, crate::crypto::hex(&h.finalize()), crate::time::now_us() - t0, q(&preview)))
         }
+        "install-plan" | "install" => {
+            let a: Vec<&str> = arg.split_whitespace().collect();
+            let disk: usize = a.first().and_then(|x| x.trim_start_matches("disk").parse().ok()).ok_or("usage: install-plan <disk> [store MiB]")?;
+            let mib: Option<u64> = a.get(if cmd == "install" { 2 } else { 1 }).and_then(|x| x.parse().ok());
+            let plan = crate::storage::install_plan(disk, mib)?;
+            let sz = |e: crate::storage::gpt::Extent| crate::storage::size(e.last - e.first + 1);
+            if cmd == "install-plan" {
+                return Ok(format!(
+                    "{{\"disk\":{},\"fingerprint\":\"{:08x}\",\"blank_disk\":{},\"boot\":{{\"first\":{},\"last\":{},\"size\":{}}},\"store\":{{\"first\":{},\"last\":{},\"size\":{}}},\"changes\":{}}}",
+                    disk,
+                    plan.fingerprint,
+                    plan.blank,
+                    plan.boot.first,
+                    plan.boot.last,
+                    q(&sz(plan.boot)),
+                    plan.store.first,
+                    plan.store.last,
+                    q(&sz(plan.store)),
+                    q(&format!(
+                        "{}add NOVA's boot partition ({}) and its store ({}) in unallocated space; no other partition changes",
+                        if plan.blank { "give this blank disk a partition table, then " } else { "" },
+                        sz(plan.boot),
+                        sz(plan.store)
+                    ))
+                ));
+            }
+            let fp = a.get(1).and_then(|x| u32::from_str_radix(x, 16).ok()).ok_or("usage: install <disk> <fingerprint> [store MiB]")?;
+            if fp != plan.fingerprint {
+                return Err(String::from("fingerprint does not match the current plan (run install-plan again)"));
+            }
+            crate::storage::install(&plan).map(|m| format!("{{\"installed\":{}}}", q(&m)))
+        }
         "disk-plan" | "disk-create" => {
             let a: Vec<&str> = arg.split_whitespace().collect();
             let disk: usize = a.first().and_then(|x| x.trim_start_matches("disk").parse().ok()).ok_or("usage: disk-plan <disk> [MiB]")?;
@@ -1131,7 +1252,10 @@ fn execute(cmd: &str, arg: &str) -> Result<String, String> {
                 let ip = |a: [u8; 4]| format!("\"{}.{}.{}.{}\"", a[0], a[1], a[2], a[3]);
                 let crashes: Vec<String> = i.crashes.iter().map(|c| q(c)).collect();
                 Ok(format!(
-                    "{{\"device\":{},\"service\":\"netdrv\",\"pid\":{},\"mac\":{},\"address\":{},\"router\":{},\"name_server\":{},\"frames_in\":{},\"frames_out\":{},\"interrupts\":{},\"irq\":{},\"connections_opened\":{},\"bytes_sent\":{},\"bytes_received\":{},\"restarts\":{},\"crashes\":[{}],\"stopped\":{}}}",
+                    "{{\"mode\":{},\"prefix\":{},\"saved\":{},\"device\":{},\"service\":\"netdrv\",\"pid\":{},\"mac\":{},\"address\":{},\"router\":{},\"name_server\":{},\"frames_in\":{},\"frames_out\":{},\"interrupts\":{},\"irq\":{},\"connections_opened\":{},\"bytes_sent\":{},\"bytes_received\":{},\"restarts\":{},\"crashes\":[{}],\"stopped\":{}}}",
+                    q(i.mode),
+                    i.prefix,
+                    q(&crate::devices::net::settings()),
                     q(&i.device),
                     i.pid,
                     q(&i.mac),
@@ -1150,6 +1274,10 @@ fn execute(cmd: &str, arg: &str) -> Result<String, String> {
                     i.stopped.as_deref().map(q).unwrap_or_else(|| String::from("null"))
                 ))
             }
+        },
+        "net-set" => match crate::devices::net::set(arg) {
+            Ok(()) => Ok(format!("{{\"set\":{}}}", q(&crate::devices::net::settings()))),
+            Err(e) => Err(e),
         },
         "net-fetch" => {
             let a: Vec<&str> = arg.split_whitespace().collect();
@@ -1206,6 +1334,11 @@ fn execute(cmd: &str, arg: &str) -> Result<String, String> {
             let pcm = crate::devices::sound::tone(hz, ms, 12_000);
             let n = crate::devices::sound::play(&pcm)?;
             Ok(format!("{{\"hz\":{},\"ms\":{},\"bytes\":{}}}", hz, ms, n))
+        }
+        "lx-state" => {
+            let pid: u32 = arg.trim().parse().map_err(|_| String::from("usage: lx-state <pid>"))?;
+            let s = crate::task::linux_state(pid).ok_or_else(|| format!("no process {}", pid))?;
+            Ok(format!("{{\"state\":{}}}", q(&s)))
         }
         "threads" => Ok(format!(
             "{{\"slice_ms\":{},\"max_threads_per_program\":{},\"preemptions\":{}}}",
@@ -1269,6 +1402,14 @@ fn execute(cmd: &str, arg: &str) -> Result<String, String> {
             let lba: u64 = a.get(1).and_then(|x| x.parse().ok()).ok_or("usage: disk-read <disk> <lba>")?;
             let b = crate::storage::read_raw(disk, lba)?;
             Ok(format!("{{\"hex\":\"{}\"}}", crate::crypto::hex(&b)))
+        }
+        "store-read" => {
+            let (cell, key) = split(arg);
+            if cell.is_empty() || key.is_empty() || !cell.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+                return Err(String::from("usage: store-read <cell> <file>"));
+            }
+            let v = crate::storage::get(&crate::task::linux_folder(cell), key).ok_or_else(|| String::from("no such file"))?;
+            Ok(format!("{{\"bytes\":{},\"text\":{}}}", v.len(), q(&String::from_utf8_lossy(&v[..v.len().min(4096)]))))
         }
         "store-test" => {
             let ns = "selftest";
@@ -1366,8 +1507,20 @@ fn outcome_json(o: &crate::task::Outcome) -> String {
             },
         ),
         crate::task::Ending::Killed { reason, rip, addr } => {
-            let m = o.message.as_deref().map_or(String::new(), |m| format!(",\"message\":{}", q(m)));
-            ("killed", format!("\"reason\":{},\"rip\":\"{:#x}\",\"address\":\"{:#x}\"{}", q(reason), rip, addr, m))
+            let m = o
+                .message
+                .as_deref()
+                .map_or(String::new(), |m| format!(",\"message\":{}", q(m)));
+            (
+                "killed",
+                format!(
+                    "\"reason\":{},\"rip\":\"{:#x}\",\"address\":\"{:#x}\"{}",
+                    q(reason),
+                    rip,
+                    addr,
+                    m
+                ),
+            )
         }
         crate::task::Ending::Refused(r) => ("refused", format!("\"reason\":{}", q(r))),
     };
@@ -1410,7 +1563,13 @@ pub fn audit_entries(n: usize) -> Vec<AuditView> {
     let from = a.len().saturating_sub(n);
     a[from..]
         .iter()
-        .map(|e| AuditView { at_us: e.at_us, session: e.session, caps: caps_names(e.caps), command: e.command.clone(), outcome: e.outcome })
+        .map(|e| AuditView {
+            at_us: e.at_us,
+            session: e.session,
+            caps: caps_names(e.caps),
+            command: e.command.clone(),
+            outcome: e.outcome,
+        })
         .collect()
 }
 
@@ -1434,7 +1593,11 @@ fn audit_json(n: usize) -> String {
             )
         })
         .collect();
-    format!("{{\"total\":{},\"entries\":[{}]}}", AUDIT_TOTAL.load(Ordering::Relaxed), items.join(","))
+    format!(
+        "{{\"total\":{},\"entries\":[{}]}}",
+        AUDIT_TOTAL.load(Ordering::Relaxed),
+        items.join(",")
+    )
 }
 
 pub fn agent_security_json() -> String {
@@ -1518,18 +1681,39 @@ fn mem() -> String {
 fn trace() -> String {
     let stages: Vec<String> = crate::trace_snapshot()
         .iter()
-        .map(|(n, us, d)| format!("{{\"stage\":{},\"at_us\":{},\"detail\":{}}}", q(n), us, q(d)))
+        .map(|(n, us, d)| {
+            format!(
+                "{{\"stage\":{},\"at_us\":{},\"detail\":{}}}",
+                q(n),
+                us,
+                q(d)
+            )
+        })
         .collect();
-    format!("{{\"stages\":[{}],\"kernel_ready_us\":{}}}", stages.join(","), crate::facts().ready_us)
+    format!(
+        "{{\"stages\":[{}],\"kernel_ready_us\":{}}}",
+        stages.join(","),
+        crate::facts().ready_us
+    )
 }
 
 fn irq() -> String {
-    let irqs: Vec<String> = interrupts::IRQS.iter().map(|c| format!("{}", c.load(Ordering::Relaxed))).collect();
+    let irqs: Vec<String> = interrupts::IRQS
+        .iter()
+        .map(|c| format!("{}", c.load(Ordering::Relaxed)))
+        .collect();
     let exc: Vec<String> = interrupts::EXCEPTIONS
         .iter()
         .enumerate()
         .filter(|(_, c)| c.load(Ordering::Relaxed) > 0)
-        .map(|(v, c)| format!("{{\"vector\":{},\"name\":{},\"count\":{}}}", v, q(interrupts::exception_name(v as u64)), c.load(Ordering::Relaxed)))
+        .map(|(v, c)| {
+            format!(
+                "{{\"vector\":{},\"name\":{},\"count\":{}}}",
+                v,
+                q(interrupts::exception_name(v as u64)),
+                c.load(Ordering::Relaxed)
+            )
+        })
         .collect();
     format!(
         "{{\"timer_hz\":{},\"ticks\":{},\"irq\":[{}],\"exceptions\":[{}],\"spurious\":{}}}",
@@ -1559,8 +1743,10 @@ fn cells_json() -> String {
                 )
             })
             .collect();
-        let rej: Vec<String> =
-            rejected.iter().map(|r| format!("{{\"name\":{},\"reason\":{}}}", q(&r.name), q(r.reason))).collect();
+        let rej: Vec<String> = rejected
+            .iter()
+            .map(|r| format!("{{\"name\":{},\"reason\":{}}}", q(&r.name), q(r.reason)))
+            .collect();
         format!(
             "{{\"trusted_signer\":\"{}\",\"cells\":[{}],\"rejected\":[{}]}}",
             crate::crypto::hex(&cells::trusted_key_id()),
@@ -1575,11 +1761,27 @@ fn security_json() -> String {
     let probes: Vec<String> = p
         .probes
         .iter()
-        .map(|r| format!("{{\"probe\":{},\"expect_fault\":{},\"faulted\":{},\"pass\":{}}}", q(r.name), r.expect_fault, r.faulted, r.pass()))
+        .map(|r| {
+            format!(
+                "{{\"probe\":{},\"expect_fault\":{},\"faulted\":{},\"pass\":{}}}",
+                q(r.name),
+                r.expect_fault,
+                r.faulted,
+                r.pass()
+            )
+        })
         .collect();
     let stacks: Vec<String> = vmm::stacks()
         .iter()
-        .map(|(n, s)| format!("{{\"name\":{},\"guard\":{},\"bottom\":{},\"top\":{}}}", q(n), s.guard, s.bottom, s.top))
+        .map(|(n, s)| {
+            format!(
+                "{{\"name\":{},\"guard\":{},\"bottom\":{},\"top\":{}}}",
+                q(n),
+                s.guard,
+                s.bottom,
+                s.top
+            )
+        })
         .collect();
     let rng = crate::random::sources();
     format!(
@@ -1634,7 +1836,14 @@ fn selftest() -> String {
     run("ui-protocol", crate::ui_proto::self_test());
     run("intent", crate::intent::self_test().map(|_| ()));
     let probes = crate::security::run_probes();
-    run("protection-probes", if probes.iter().all(|p| p.pass()) { Ok(()) } else { Err("a protection probe failed") });
+    run(
+        "protection-probes",
+        if probes.iter().all(|p| p.pass()) {
+            Ok(())
+        } else {
+            Err("a protection probe failed")
+        },
+    );
     let all = results.iter().all(|r| r.contains("\"pass\":true"));
     format!("{{\"pass\":{},\"results\":[{}]}}", all, results.join(","))
 }

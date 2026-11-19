@@ -70,6 +70,8 @@ pub struct Tty {
     pub pgrp: u32,
     /// Signals the keys raised, for the foreground group.
     pub signals: Vec<u8>,
+    /// Events so far (keys arrived, output taken): edges for edge-triggered epoll.
+    pub gen: u64,
 }
 
 /// What a read gets.
@@ -98,6 +100,7 @@ impl Tty {
             output: Vec::new(),
             pgrp,
             signals: Vec::new(),
+            gen: 0,
         }
     }
 
@@ -271,6 +274,7 @@ impl Tty {
 
     /// Keys typed in the window.
     pub fn input(&mut self, bytes: &[u8]) {
+        self.gen += 1;
         for &b0 in bytes {
             let mut b = b0;
             if self.iflag & ISTRIP != 0 {

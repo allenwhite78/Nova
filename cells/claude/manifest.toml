@@ -5,7 +5,10 @@
 # It runs in a terminal window, with its JavaScript engine's JIT off (only signed files ever
 # become code on NOVA), starts other programs (its tools run commands in BusyBox's shell),
 # keeps its settings and conversations in its own folder on the store, and reaches only
-# Anthropic's API.
+# Anthropic's API. Its API key comes from the owner, typed into NOVA's own prompt the first
+# time it starts (`secret`); NOVA keeps it for this cell only (`forget-secret claude` in
+# the Terminal takes it back). `home_seed` gives its first start settings that skip the
+# sign-in walk-through, which would check hosts this cell may not reach.
 name = "claude"
 title = "Claude Code"
 version = "2.1.326"
@@ -15,4 +18,6 @@ terminal = "yes"
 capabilities = ["processes", "store"]
 net = "api.anthropic.com:443"
 env = "BUN_JSC_useJIT=0 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 SHELL=/bin/sh"
+secret = "ANTHROPIC_API_KEY"
+home_seed = "first-start.json:.claude.json"
 cpu_ms = 60000
