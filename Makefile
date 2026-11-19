@@ -24,7 +24,7 @@ else
 CARGO_FLAGS := --locked --config .cargo/vendored.toml
 endif
 
-.PHONY: all kernel apps iso keys cells run run-headless test fonts clean wasm wasmcheck fscheck fmtcheck vtcheck
+.PHONY: all kernel apps iso keys cells run run-headless test fonts clean wasm wasmcheck fscheck fmtcheck vtcheck claude-code
 
 all: iso
 
@@ -104,6 +104,7 @@ $(BUILD)/cells/%.cell: $(NOVACELL) $(TRUST) apps $$(shell find cells/% -type f) 
 	if [ -f $(APPS_OUT)/$* ]; then cp $(APPS_OUT)/$* $(BUILD)/stage/$*/app.elf; fi
 	if [ -f $(WASM_OUT)/$*.wasm ]; then cp $(WASM_OUT)/$*.wasm $(BUILD)/stage/$*/app.wasm; fi
 	if [ -f linux-apps/prebuilt/$* ]; then cp linux-apps/prebuilt/$* $(BUILD)/stage/$*/app.elf; fi
+	if [ -f $(BUILD)/thirdparty/$*/app.elf ]; then cp $(BUILD)/thirdparty/$*/app.elf $(BUILD)/stage/$*/app.elf; fi
 	$(NOVACELL) pack $(BUILD)/stage/$* $@ $(SECRET)
 
 cells: $(CELLS)
@@ -115,7 +116,7 @@ iso: kernel cells $(LIMINE)/limine
 	rm -rf $(BUILD)/iso_root
 	mkdir -p $(BUILD)/iso_root/boot/limine $(BUILD)/iso_root/EFI/BOOT
 	cp $(KERNEL) $(BUILD)/iso_root/boot/nova-kernel
-	cp $(filter-out %/node.cell,$(CELLS)) $(BUILD)/iso_root/boot/
+	cp $(filter-out %/node.cell %/claude.cell %/claude-test.cell,$(CELLS)) $(BUILD)/iso_root/boot/
 	cp boot/limine.conf $(LIMINE)/limine-bios.sys $(LIMINE)/limine-bios-cd.bin \
 	   $(LIMINE)/limine-uefi-cd.bin $(BUILD)/iso_root/boot/limine/
 	cp $(LIMINE)/BOOTX64.EFI $(BUILD)/iso_root/EFI/BOOT/
@@ -137,6 +138,33 @@ iso: kernel cells $(LIMINE)/limine
 		$(BUILD)/iso_root -o $(BUILD)/nova-big.iso
 	$(LIMINE)/limine bios-install $(BUILD)/nova-big.iso 2>/dev/null
 	@echo "built $(BUILD)/nova-big.iso ($$(du -h $(BUILD)/nova-big.iso | cut -f1))"
+	# The Claude image (ADR-0025): the system plus Claude Code, only when this machine has
+	# downloaded it (`make claude-code`). Claude Code is Anthropic's, all rights reserved:
+	# this image is for the machine that built it and is never published.
+	if [ -f $(BUILD)/thirdparty/claude/app.elf ]; then \
+	  rm -f $(BUILD)/iso_root/boot/node.cell; \
+	  cp $(BUILD)/cells/claude.cell $(BUILD)/cells/claude-test.cell $(BUILD)/iso_root/boot/; \
+	  sed 's|^    module_path: boot():/boot/hello.cell|    module_path: boot():/boot/claude.cell\n    module_string: claude\n    module_path: boot():/boot/claude-test.cell\n    module_string: claude-test\n&|' boot/limine.conf > $(BUILD)/iso_root/boot/limine/limine.conf; \
+	  xorriso -as mkisofs -quiet -R -r -J -b boot/limine/limine-bios-cd.bin \
+		-no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
+		-apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
+		-efi-boot-part --efi-boot-image --protective-msdos-label \
+		$(BUILD)/iso_root -o $(BUILD)/nova-claude.iso && \
+	  $(LIMINE)/limine bios-install $(BUILD)/nova-claude.iso 2>/dev/null && \
+	  echo "built $(BUILD)/nova-claude.iso ($$(du -h $(BUILD)/nova-claude.iso | cut -f1), local only: contains Claude Code)"; \
+	fi
+
+# Claude Code (ADR-0025), downloaded from npm at a pinned version; npm checks the package's
+# integrity hash. It lands in build/ (never committed: Anthropic's licence, all rights reserved).
+CLAUDE_CODE_VERSION := 2.1.326
+claude-code:
+	rm -rf $(BUILD)/thirdparty/claude && mkdir -p $(BUILD)/thirdparty/claude/pkg
+	cd $(BUILD)/thirdparty/claude && npm pack --silent @anthropic-ai/claude-code-linux-x64@$(CLAUDE_CODE_VERSION) >/dev/null
+	tar -xzf $(BUILD)/thirdparty/claude/*.tgz -C $(BUILD)/thirdparty/claude/pkg
+	mv $(BUILD)/thirdparty/claude/pkg/package/claude $(BUILD)/thirdparty/claude/app.elf
+	rm -rf $(BUILD)/thirdparty/claude/pkg $(BUILD)/thirdparty/claude/*.tgz
+	rm -f $(BUILD)/cells/claude.cell
+	@echo "Claude Code $(CLAUDE_CODE_VERSION) in $(BUILD)/thirdparty/claude/app.elf ($$(du -h $(BUILD)/thirdparty/claude/app.elf | cut -f1))"
 
 # Interactive window (needs a display).
 run: iso

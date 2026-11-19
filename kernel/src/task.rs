@@ -45,7 +45,7 @@ const STACK_REGION: u64 = 0x0000_7000_0000_0000; // stack top is randomised with
 const MAX_SEGMENTS: usize = 16;
 const MAX_IMAGE_BYTES: u64 = 16 << 20;
 /// Linux programs can be much larger (Node.js is ~110 MB of code and constants).
-const MAX_LINUX_IMAGE_BYTES: u64 = 192 << 20;
+const MAX_LINUX_IMAGE_BYTES: u64 = 512 << 20; // Claude Code is 354 MiB in memory (ADR-0025)
 /// Linux programs may start lower (linkers like lld put them at 2 MiB); the first 64 KiB stay
 /// unmapped, as on Linux.
 const LINUX_LOAD_MIN: u64 = 0x1_0000;
@@ -196,12 +196,33 @@ fn caps_list(c: u16) -> String {
     names.join(",")
 }
 
+/// The program a cell runs: its own `app.elf`, or, if its signed manifest says
+/// `program = "<cell>"` and it has none, that Linux cell's signed `app.elf`, run with *this*
+/// cell's manifest (its capabilities, network, arguments and environment). One large
+/// program, several configurations (ADR-0025).
+pub fn program_elf(name: &str) -> Option<&'static [u8]> {
+    if let Some(e) = cells::read(&alloc::format!("{}/app.elf", name)) {
+        return Some(e);
+    }
+    let m = String::from_utf8_lossy(cells::read(&alloc::format!("{}/manifest.toml", name))?).into_owned();
+    let other = manifest_field(&m, "program")?;
+    if other == name || other.is_empty() || !other.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        return None;
+    }
+    // Only Linux programs, and only for a Linux manifest.
+    let om = String::from_utf8_lossy(cells::read(&alloc::format!("{}/manifest.toml", other))?).into_owned();
+    if manifest_field(&m, "abi").as_deref() != Some("linux") || manifest_field(&om, "abi").as_deref() != Some("linux") {
+        return None;
+    }
+    cells::read(&alloc::format!("{}/app.elf", other))
+}
+
 /// The window title and capabilities an app's signed manifest grants (None if not an app).
 pub fn app_manifest(name: &str) -> Option<(String, u16)> {
     if is_local(name) {
         return local_app(name).map(|a| (a.title, a.caps));
     }
-    if cells::read(&alloc::format!("{}/app.elf", name)).is_none() {
+    if program_elf(name).is_none() {
         cells::read(&alloc::format!("{}/app.wasm", name))?;
     }
     let m = cells::read(&alloc::format!("{}/manifest.toml", name)).map(|m| String::from_utf8_lossy(m).into_owned())?;
@@ -246,9 +267,61 @@ pub struct Ctx {
     pub rflags: u64,
 }
 
-/// FXSAVE image: x87, MMX and SSE state, 512 bytes, 16-byte aligned.
-#[repr(C, align(16))]
-pub struct Fx([u8; 512]);
+/// A thread's SIMD state (ADR-0025): an XSAVE area (x87, SSE and AVX: 832 bytes) when the
+/// CPU has XSAVE, else an FXSAVE image (512 bytes). Always `FX_MAX` bytes, 64-byte aligned.
+pub const FX_MAX: usize = 1024;
+#[repr(C, align(64))]
+pub struct Fx(pub [u8; FX_MAX]);
+
+/// XCR0 when XSAVE is on (x87 | SSE | AVX), 0 when only FXSAVE is used.
+pub static XSAVE_FEATURES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the save area in use (512 with FXSAVE).
+pub static FX_SIZE: AtomicU64 = AtomicU64::new(512);
+
+/// Turn on XSAVE and AVX if the CPU has them (CR4.OSXSAVE, XCR0 = x87|SSE|AVX), so programs
+/// may use AVX and its registers are kept across switches and signals. AVX-512 stays off.
+fn init_xsave() {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let c1 = __cpuid(1);
+    if c1.ecx & (1 << 26) == 0 || c1.ecx & (1 << 28) == 0 {
+        return; // no XSAVE or no AVX: FXSAVE as before
+    }
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        cr4 |= 1 << 18;
+        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack));
+        let supported = __cpuid_count(0xD, 0).eax as u64;
+        let xcr0 = supported & 0b111;
+        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") 0u32, options(nostack));
+        let size = __cpuid_count(0xD, 0).ebx as u64; // for the features now enabled
+        if size as usize > FX_MAX || xcr0 & 0b11 != 0b11 {
+            core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") 3u32, in("edx") 0u32, options(nostack));
+            return;
+        }
+        nova_xsave = 1;
+        XSAVE_FEATURES.store(xcr0, Ordering::Relaxed);
+        FX_SIZE.store(size, Ordering::Relaxed);
+    }
+}
+
+/// Save the CPU's SIMD state into `p` (an `Fx`), with XSAVE or FXSAVE.
+unsafe fn fx_save(p: *mut u8) {
+    if nova_xsave != 0 {
+        core::arch::asm!("xsave64 [{}]", in(reg) p, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack));
+    } else {
+        core::arch::asm!("fxsave64 [{}]", in(reg) p, options(nostack));
+    }
+}
+
+/// Load the SIMD state from `p` (an `Fx` the kernel wrote or checked).
+unsafe fn fx_restore(p: *const u8) {
+    if nova_xsave != 0 {
+        core::arch::asm!("xrstor64 [{}]", in(reg) p, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack));
+    } else {
+        core::arch::asm!("fxrstor64 [{}]", in(reg) p, options(nostack));
+    }
+}
 
 global_asm!(
     r#"
@@ -259,6 +332,8 @@ nova_trap_stack_top: .quad 0
 nova_user_rsp_scratch: .quad 0
 .global nova_cur_fx
 nova_cur_fx: .quad 0
+.global nova_xsave
+nova_xsave: .quad 0
 
 .section .text
 // fn nova_resume_user(ctx rdi, save_rsp_at rsi) -> u64
@@ -274,8 +349,15 @@ nova_resume_user:
     push r14
     push r15
     mov [rsi], rsp
-    mov rax, [rip + nova_cur_fx]
-    fxrstor [rax]
+    mov rcx, [rip + nova_cur_fx]
+    cmp qword ptr [rip + nova_xsave], 0
+    je 2f
+    mov eax, -1
+    mov edx, -1
+    xrstor64 [rcx]
+    jmp 3f
+2:  fxrstor64 [rcx]
+3:
     push 0x1B                    // SS  (user data 0x18 | RPL 3)
     push qword ptr [rdi + 128]   // RSP
     mov rax, [rdi + 136]         // RFLAGS: keep arithmetic flags only, force IF on
@@ -304,8 +386,15 @@ nova_resume_user:
 // fn nova_resume_kernel(saved_rsp rdi, result rsi) -> !
 .global nova_resume_kernel
 nova_resume_kernel:
-    mov rax, [rip + nova_cur_fx]
-    fxsave [rax]
+    mov rcx, [rip + nova_cur_fx]
+    cmp qword ptr [rip + nova_xsave], 0
+    je 2f
+    mov eax, -1
+    mov edx, -1
+    xsave64 [rcx]
+    jmp 3f
+2:  fxsave64 [rcx]
+3:
     mov rsp, rdi
     mov rax, rsi
     pop r15
@@ -367,6 +456,7 @@ nova_syscall_entry:
 extern "C" {
     static mut nova_trap_stack_top: u64;
     static mut nova_cur_fx: u64;
+    static mut nova_xsave: u64;
     fn nova_resume_user(ctx: *const Ctx, save_rsp_at: *mut u64) -> u64;
     fn nova_resume_kernel(saved_rsp: u64, result: u64) -> !;
     fn nova_syscall_entry();
@@ -401,7 +491,7 @@ const MSR_SFMASK: u32 = 0xC000_0084;
 static CLEAN_FX: SpinLock<Option<Box<Fx>>> = SpinLock::new(None);
 
 fn clean_fx() -> Box<Fx> {
-    let mut b = Box::new(Fx([0; 512]));
+    let mut b = Box::new(Fx([0; FX_MAX]));
     if let Some(c) = CLEAN_FX.lock().as_ref() {
         b.0.copy_from_slice(&c.0);
     }
@@ -412,7 +502,8 @@ fn clean_fx() -> Box<Fx> {
 pub fn init() -> Result<(), &'static str> {
     let trap = vmm::alloc_stack("user-trap", 16)?;
     crate::gdt::set_rsp0(trap.top);
-    let mut clean = Box::new(Fx([0; 512]));
+    init_xsave();
+    let mut clean = Box::new(Fx([0; FX_MAX]));
     unsafe {
         nova_trap_stack_top = trap.top;
         // Capture a pristine SIMD state: reset x87, zero every XMM register.
@@ -422,10 +513,12 @@ pub fn init() -> Result<(), &'static str> {
             "pxor xmm4, xmm4", "pxor xmm5, xmm5", "pxor xmm6, xmm6", "pxor xmm7, xmm7",
             "pxor xmm8, xmm8", "pxor xmm9, xmm9", "pxor xmm10, xmm10", "pxor xmm11, xmm11",
             "pxor xmm12, xmm12", "pxor xmm13, xmm13", "pxor xmm14, xmm14", "pxor xmm15, xmm15",
-            "fxsave [{}]",
+            "fxsave64 [{}]",
             in(reg) clean.0.as_mut_ptr(),
             options(nostack)
         );
+        // With XSAVE: an all-zero header (XSTATE_BV 0) restores every component to its
+        // initial state, except MXCSR, which comes from the legacy area set below.
         // MXCSR default: all SIMD exceptions masked.
         clean.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
         arch::wrmsr(MSR_EFER, arch::rdmsr(MSR_EFER) | 1); // SCE
@@ -527,7 +620,7 @@ const RESULT_DEADLOCK: u64 = 5;
 /// Resume the same thread with new registers (`SWITCH_CTX`, and `SWITCH_FX` if set): a
 /// signal handler starts, or one returned (rt_sigreturn).
 const RESULT_RESUME: u64 = 6;
-static mut SWITCH_FX: Option<[u8; 512]> = None;
+static mut SWITCH_FX: Option<[u8; FX_MAX]> = None;
 
 /// Run a Linux thread's signal handler as its system call returns `v`. Kept out of
 /// `nova_syscall` so that function's stack frame stays small (driver services can run
@@ -553,11 +646,9 @@ fn deliver_now(pid: u32, space: Space, f: &SyscallFrame, v: i64) {
 }
 
 /// The running thread's SIMD state, as it is in the CPU now (during a system call).
-fn fx_now() -> [u8; 512] {
-    #[repr(C, align(16))]
-    struct A([u8; 512]);
-    let mut a = A([0; 512]);
-    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) a.0.as_mut_ptr(), options(nostack)) };
+fn fx_now() -> [u8; FX_MAX] {
+    let mut a = Fx([0; FX_MAX]);
+    unsafe { fx_save(a.0.as_mut_ptr()) };
     a.0
 }
 
@@ -1771,7 +1862,7 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
     };
     let elf = match module {
         Some(_) => cells::read("wasm/app.elf").ok_or("the WebAssembly runtime cell is missing")?,
-        None => cells::read(&alloc::format!("{}/app.elf", name)).ok_or("no such app (cell must contain a signed app.elf or app.wasm)")?,
+        None => program_elf(name).ok_or("no such app (cell must contain a signed app.elf or app.wasm)")?,
     };
     if module.map(|m| m.len() > MAX_WASM_BYTES).unwrap_or(false) {
         return Err("WebAssembly module too large");
@@ -1881,8 +1972,14 @@ fn create_with(name: &str, arg: u64, persistent: bool, input: Option<&[u8]>, ter
                 .and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "args", 256))
                 .unwrap_or_default();
             let args: Vec<&str> = args.split_whitespace().take(15).collect();
+            // Environment from the signed manifest (`env = "NAME=value ..."`), checked.
+            let env = cells::read(&alloc::format!("{}/manifest.toml", name))
+                .and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "env", 1024))
+                .unwrap_or_default();
+            let env = linux::manifest_env(&env)?;
+            let env: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
             let base = if loader.is_some() { linux::LOADER_BIAS } else { 0 };
-            let sp = linux::initial_stack(space, top, name, &args, term.is_some(), entry, phdr, phnum, base)?;
+            let sp = linux::initial_stack(space, top, name, &args, term.is_some(), &env, entry, phdr, phnum, base)?;
             return Ok((sp + 8, module_at)); // ctx.rsp = top - 8 below → sp
         }
         Ok((top, module_at))
@@ -2007,7 +2104,7 @@ fn activate(pid: u32, event: Option<Event>) -> State {
         let saved_fx = nova_cur_fx;
         let saved_top = nova_trap_stack_top;
         if outer != 0 {
-            core::arch::asm!("fxsave [{}]", in(reg) saved_fx, options(nostack));
+            fx_save(saved_fx as *mut u8);
             let here: u64;
             core::arch::asm!("mov {}, rsp", out(reg) here, options(nomem, nostack));
             let top = (here - 4096) & !15;
@@ -2142,7 +2239,7 @@ fn activate(pid: u32, event: Option<Event>) -> State {
         if outer != 0 {
             nova_trap_stack_top = saved_top;
             crate::gdt::set_rsp0(saved_top);
-            core::arch::asm!("fxrstor [{}]", in(reg) saved_fx, options(nostack));
+            fx_restore(saved_fx as *const u8);
             DEADLINE_US.store(saved_deadline + (time::now_us() - t0), Ordering::Relaxed);
             if let Some(s) = outer_space {
                 s.activate();

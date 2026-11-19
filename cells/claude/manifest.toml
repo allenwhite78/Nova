@@ -1,0 +1,18 @@
+# Claude Code (ADR-0025): Anthropic's command-line coding agent, the real program
+# (`@anthropic-ai/claude-code-linux-x64`, pinned in the Makefile), downloaded by
+# `make claude-code` on the machine that builds NOVA. It is Anthropic's, all rights reserved,
+# so it is never committed or published: only this manifest is.
+# It runs in a terminal window, with its JavaScript engine's JIT off (only signed files ever
+# become code on NOVA), starts other programs (its tools run commands in BusyBox's shell),
+# keeps its settings and conversations in its own folder on the store, and reaches only
+# Anthropic's API.
+name = "claude"
+title = "Claude Code"
+version = "2.1.326"
+abi = "linux"
+entry = "app.elf"
+terminal = "yes"
+capabilities = ["processes", "store"]
+net = "api.anthropic.com:443"
+env = "BUN_JSC_useJIT=0 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 SHELL=/bin/sh"
+cpu_ms = 60000

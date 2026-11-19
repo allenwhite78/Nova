@@ -26,7 +26,7 @@ pub const TRUSTED_KEY: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/tru
 const MAGIC: &[u8; 8] = b"NOVACELL";
 const VERSION: u32 = 2;
 const TRAILER: usize = 4 + 8 + 64;
-const MAX_CELL: usize = 160 << 20;
+const MAX_CELL: usize = 512 << 20; // Claude Code's cell is 371 MB (ADR-0025)
 const MAX_ENTRIES: usize = 4096;
 const MAX_NAME: usize = 255;
 

@@ -99,7 +99,7 @@ def pid() -> int | None:
 
 def boot(window: bool = False, memory: int = 512, timeout: float = 120.0, provision: bool = True,
          disks: list | None = None, iommu: bool = True, quarantine: bool = True, replay: bool = True, usbgate: bool = True, pku: bool = True,
-         netpolicy: bool = True, big: bool = False, repoverify: bool = True, termturn: bool = True) -> dict:
+         netpolicy: bool = True, big: bool = False, repoverify: bool = True, termturn: bool = True, claude: bool = False) -> dict:
     """Start NOVA in QEMU and wait until the kernel reports ready.
 
     A fresh 256-bit agent key is generated for every boot and passed to NOVA via
@@ -127,7 +127,7 @@ def boot(window: bool = False, memory: int = 512, timeout: float = 120.0, provis
         "-m", f"{memory}M",
         "-drive", f"if=pflash,format=raw,readonly=on,file={_first(OVMF_CODE_CANDIDATES, 'NOVA_OVMF_CODE')}",
         "-drive", f"if=pflash,format=raw,file={vars_copy}",
-        "-cdrom", str(BUILD / "nova-big.iso" if big else ISO),
+        "-cdrom", str(BUILD / "nova-claude.iso" if claude else BUILD / "nova-big.iso" if big else ISO),
         "-serial", f"file:{SERIAL}",
         "-chardev", f"socket,id=agent,path={AGENT_SOCK},server=on,wait=off",
         "-serial", "chardev:agent",

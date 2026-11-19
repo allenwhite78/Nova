@@ -1,0 +1,14 @@
+# Claude Code against the fake Anthropic API (tools/fakeapi.py) on the test host: the same
+# signed program as the `claude` cell, configured by this manifest (ADR-0025). It reaches
+# only 10.0.2.2:18800, and carries a fake key; nothing real is ever used in tests.
+name = "claude-test"
+title = "Claude Code (test API)"
+version = "2.1.326"
+abi = "linux"
+entry = "app.elf"
+program = "claude"
+terminal = "yes"
+capabilities = ["processes", "store"]
+net = "10.0.2.2:18800"
+env = "BUN_JSC_useJIT=0 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 SHELL=/bin/sh ANTHROPIC_BASE_URL=http://10.0.2.2:18800 ANTHROPIC_API_KEY=sk-ant-fake-test-key-0123456789"
+cpu_ms = 60000
