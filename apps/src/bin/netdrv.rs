@@ -60,6 +60,7 @@ const MB_NEXT_POLL: u64 = 104;
 const MB_IRQS: u64 = 112;
 const MB_PREFIX: u64 = 120;
 const MB_MODE: u64 = 124; // 0 DHCP, 1 static
+const MB_REFUSED: u64 = 128; // connections refused as not public (ADR-0028)
 const READY: u32 = 0x4E4E_4554; // "NNET"
 const DATA_PAGES: u64 = 16;
 const DATA_BYTES: usize = DATA_PAGES as usize * 4096;
@@ -289,7 +290,7 @@ impl phy::Device for Nic {
 }
 
 enum Conn {
-    Resolving { query: dns::QueryHandle, port: u16 },
+    Resolving { query: dns::QueryHandle, port: u16, public: bool },
     Tcp(SocketHandle),
     Failed,
 }
@@ -324,6 +325,28 @@ struct Net<'a> {
     gw: [u8; 4],
     dns_ip: [u8; 4],
     prefix: u8,
+    /// Connections refused because they asked for public addresses only (ADR-0028).
+    refused: u32,
+}
+
+/// A public (globally routable) IPv4 address: not this network's own ranges, so a web page
+/// can't make NOVA reach the owner's router, printer or other machines (ADR-0028).
+fn public(a: [u8; 4]) -> bool {
+    let x = u32::from_be_bytes(a);
+    let within = |net: u32, bits: u32| x >> (32 - bits) == net >> (32 - bits);
+    !(within(0x0000_0000, 8)          // "this" network
+        || within(0x0A00_0000, 8)     // 10/8
+        || within(0x6440_0000, 10)    // 100.64/10 (shared address space)
+        || within(0x7F00_0000, 8)     // loopback
+        || within(0xA9FE_0000, 16)    // link-local
+        || within(0xAC10_0000, 12)    // 172.16/12
+        || within(0xC000_0000, 24)    // 192.0.0/24
+        || within(0xC000_0200, 24)    // documentation
+        || within(0xC0A8_0000, 16)    // 192.168/16
+        || within(0xC612_0000, 15)    // benchmarking
+        || within(0xC633_6400, 24)    // documentation
+        || within(0xCB00_7100, 24)    // documentation
+        || x >> 28 >= 14)             // multicast, reserved, broadcast
 }
 
 /// The owner's static settings, parsed as hostile text: "static a.b.c.d/p gw dns".
@@ -417,12 +440,12 @@ impl<'a> Net<'a> {
             }
             // Name lookups that finished become connections.
             for i in 0..self.conns.len() {
-                if let Some(Conn::Resolving { query, port }) = self.conns[i] {
+                if let Some(Conn::Resolving { query, port, public }) = self.conns[i] {
                     let Some(dh) = self.dns else { continue };
                     match self.sockets.get_mut::<dns::Socket>(dh).get_query_result(query) {
                         Err(dns::GetQueryResultError::Pending) => {}
                         Ok(addrs) => match addrs.first() {
-                            Some(a) => self.conns[i] = Some(self.connect(*a, port)),
+                            Some(a) => self.conns[i] = Some(self.connect(*a, port, public)),
                             None => self.conns[i] = Some(Conn::Failed),
                         },
                         Err(_) => self.conns[i] = Some(Conn::Failed),
@@ -436,7 +459,12 @@ impl<'a> Net<'a> {
         }
     }
 
-    fn connect(&mut self, addr: IpAddress, port: u16) -> Conn {
+    fn connect(&mut self, addr: IpAddress, port: u16, public_only: bool) -> Conn {
+        let IpAddress::Ipv4(v4) = addr;
+        if public_only && !public(v4.octets()) {
+            self.refused = self.refused.wrapping_add(1);
+            return Conn::Failed;
+        }
         let rx = tcp::SocketBuffer::new(vec![0u8; 65536]);
         let tx = tcp::SocketBuffer::new(vec![0u8; 65536]);
         let mut s = tcp::Socket::new(rx, tx);
@@ -447,7 +475,7 @@ impl<'a> Net<'a> {
         Conn::Tcp(self.sockets.add(s))
     }
 
-    fn open(&mut self, host: &str, port: u16) -> Result<u32, u32> {
+    fn open(&mut self, host: &str, port: u16, public: bool) -> Result<u32, u32> {
         let slot = match self.conns.iter().position(|c| c.is_none()) {
             Some(i) => i,
             None if self.conns.len() < MAX_CONNS => {
@@ -463,12 +491,12 @@ impl<'a> Net<'a> {
             return Err(6); // no address yet
         }
         let c = match dotted(host) {
-            Some(a) => self.connect(IpAddress::Ipv4(a), port),
+            Some(a) => self.connect(IpAddress::Ipv4(a), port, public),
             None => {
                 let Some(dh) = self.dns else { return Err(7) };
                 let cx = self.iface.context();
                 match self.sockets.get_mut::<dns::Socket>(dh).start_query(cx, host, DnsQueryType::A) {
-                    Ok(q) => Conn::Resolving { query: q, port },
+                    Ok(q) => Conn::Resolving { query: q, port, public },
                     Err(_) => return Err(2),
                 }
             }
@@ -596,6 +624,7 @@ pub extern "C" fn _start(_arg: u64, input: u64, len: u64) -> ! {
         gw: [0; 4],
         dns_ip: [0; 4],
         prefix: 0,
+        refused: 0,
     };
 
     let mb = dma(1);
@@ -633,7 +662,8 @@ pub extern "C" fn _start(_arg: u64, input: u64, len: u64) -> ! {
             1 => {}
             2 => {
                 let host = core::str::from_utf8(&buf[..count.min(253)]).unwrap_or("");
-                match net.open(host, arg1 as u16) {
+                // ARG0 bit 0: public addresses only (ADR-0028).
+                match net.open(host, arg1 as u16, id & 1 != 0) {
                     Ok(c) => w(mb + MB_RESULT, c),
                     Err(e) => st = e,
                 }
@@ -691,6 +721,7 @@ pub extern "C" fn _start(_arg: u64, input: u64, len: u64) -> ! {
         w(mb + MB_IRQS, irqs);
         w(mb + MB_PREFIX, net.prefix as u32);
         w(mb + MB_MODE, net.dhcp.is_none() as u32);
+        w(mb + MB_REFUSED, net.refused);
         w(mb + MB_STATUS, st);
     }
 }

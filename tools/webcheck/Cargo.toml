@@ -1,0 +1,13 @@
+[package]
+name = "webcheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host build of Darwood's page engine (the darwood-engine cell), for golden-file checks and fuzzing"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

@@ -30,6 +30,7 @@ pub const CATALOG: &[(&str, &str, &str)] = &[
     ("studio", "Lumen Studio", "Write and run apps in NOVA's own language"),
     ("disks", "Disks", "Disks, partitions and NOVA storage"),
     ("devices", "Devices", "Hardware, its drivers, and what memory each device can reach"),
+    ("darwood", "Darwood", "Web browser · sandboxed, no scripts"),
 ];
 
 pub fn create(name: &str, command: Option<String>, arg: u64) -> Option<Box<dyn App>> {
@@ -49,6 +50,7 @@ pub fn create(name: &str, command: Option<String>, arg: u64) -> Option<Box<dyn A
         "studio" => Box::new(super::studio::Studio::new()),
         "disks" => Box::new(super::disks::Disks::new()),
         "devices" => Box::new(super::devices::Devices::new()),
+        "darwood" => Box::new(super::darwood::Darwood::new(command)),
         _ => return None,
     })
 }

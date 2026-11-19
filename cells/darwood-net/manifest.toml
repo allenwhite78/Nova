@@ -1,0 +1,14 @@
+# Darwood's fetcher (ADR-0028): one HTTP or HTTPS request per run, an ordinary Linux program
+# (linux-apps/darwoodnet.c, glibc, OpenSSL from the signed runtime cell). It has no
+# capabilities and no fixed hosts: `net = "web"` means NOVA grants it exactly one host and port
+# for each run, public addresses only unless the owner asked for a local one. It trusts the
+# public roots in the runtime cell. Its raw output is parsed only by darwood-engine.
+name = "darwood-net"
+title = "Darwood: fetcher"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+capabilities = []
+net = "web"
+args = "/etc/ssl/certs/ca-certificates.crt"
+cpu_ms = 20000

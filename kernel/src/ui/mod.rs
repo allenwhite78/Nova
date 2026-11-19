@@ -23,6 +23,7 @@ pub mod studio;
 pub mod devices;
 pub mod disks;
 pub mod files;
+pub mod darwood;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -132,6 +133,8 @@ pub struct Env<'a> {
 pub enum Action {
     Launch(String),
     LaunchCommand(String),
+    /// Open a web address in a new Darwood window.
+    Browse(String),
     Notify(String),
     SetMode(Mode),
     SetAccent(usize),
@@ -214,6 +217,10 @@ pub trait App: Send {
     }
     /// Raw input bytes (agents and tests driving a terminal).
     fn input_bytes(&mut self, _b: &[u8]) -> bool {
+        false
+    }
+    /// Open an address (Darwood; agents and the intent bar).
+    fn navigate(&mut self, _url: &str) -> bool {
         false
     }
     /// Plain-text description of what the window shows, for agents and tests.
@@ -745,6 +752,7 @@ impl Desk {
             Act::Launch(n) => self.apply(None, alloc::vec![Action::Launch(String::from(n))], deferred),
             Act::Open(n) => self.apply(None, alloc::vec![Action::Launch(n)], deferred),
             Act::Command(c) => self.apply(None, alloc::vec![Action::LaunchCommand(c)], deferred),
+            Act::Browse(u) => self.apply(None, alloc::vec![Action::Browse(u)], deferred),
             Act::Theme(dark) => self.apply(None, alloc::vec![Action::SetMode(if dark { Mode::Dark } else { Mode::Light })], deferred),
             Act::Space(sp) => self.switch_space(sp.min(SPACES - 1)),
             Act::Focus(id) => {
@@ -900,6 +908,9 @@ impl Desk {
                 }
                 Action::LaunchCommand(cmd) => {
                     self.launch("terminal", Some(cmd));
+                }
+                Action::Browse(url) => {
+                    self.launch("darwood", Some(url));
                 }
                 Action::Notify(m) => self.toast = Some((m, self.now() + 4000)),
                 Action::SetMode(m) => self.set_mode(m),
@@ -1571,6 +1582,19 @@ pub fn close(id: u32) -> bool {
         d.close(id);
         d.compose();
         found
+    })
+    .unwrap_or(false)
+}
+
+/// Open an address in a window that browses (Darwood). False if it isn't one.
+pub fn navigate(window: u32, url: &str) -> bool {
+    with(|d, def| {
+        let Some(w) = d.windows.iter_mut().find(|w| w.id == window) else { return false };
+        let ok = w.app.navigate(url);
+        w.dirty |= ok;
+        d.apply(Some(window), Vec::new(), def);
+        d.compose();
+        ok
     })
     .unwrap_or(false)
 }

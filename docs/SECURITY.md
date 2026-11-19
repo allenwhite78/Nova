@@ -155,6 +155,16 @@ Every row is checked by `make test` (check names in quotes) or at every boot (bo
 | Robustness | Host fuzzing, including corruption repackaged with valid checksums so it reaches the XML and pixel code; crashing inputs kept in `tests/formats/regress/` | "corrupted files never crash or hang a decoder"; about 100,000 cases during development; the 3 bugs found are fixed and their files are re-tested |
 | Correctness | Compared with pypng, Pillow (libjpeg-turbo), poppler's pdftotext, python-docx, python-pptx, LibreOffice and Python's codecs/csv; NOVA's output equals the host build's byte for byte (347 files) | the "pictures / photos / Office / PDF / text" checks and "inside NOVA, every file is shown exactly as …" |
 
+### The web (Darwood, ADR-0028)
+| Control | How | Evidence |
+|---|---|---|
+| The kernel never reads web content | HTTP, gzip, character sets, HTML and CSS are read only in `darwood-engine` (ring 3, only `emit`); the kernel reads the engine's bounded line format, itself parsed as hostile (counts bounded, link ids checked, every address re-parsed) | Boot self-test (`web` stage: known page, 15 hostile lines, 17 address tricks); "Darwood's engine on the host…"; "fuzzing the engine: 0 panics" |
+| The fetcher can reach one site | `darwood-net` has no capabilities and no fixed hosts (`net = "web"`); the kernel grants each run exactly the URL's host and port; only a cell whose signed manifest says `net = "web"` can be given a grant | "the per-run grant holds: a fetcher granted one port can't reach another" (negative control: allow-lists off → it reaches it); "a cell without `net = \"web\"` can't be given a per-run grant" |
+| Web pages can't reach the local network | Public-only connections, checked by the network service on the address a name resolves to (private, loopback, link-local, 100.64/10, multicast, reserved refused); pictures, links, forms and redirects from a public page are public-only; a blocked page has an owner-only "Open anyway" | ATTACK checks: a public page's private picture (the server never sees the request), link and redirect are blocked (negative control: check off → the picture is fetched) |
+| Certificates are checked | TLS 1.2+ with OpenSSL; host name verified; only the public roots shipped in the runtime cell; the test CA is trusted only by `darwood-net-test`, chosen only by the machine's configuration | "the release fetcher trusts public roots only: the test CA's certificate is refused" |
+| No scripts, no tracking | No JavaScript engine; `javascript:`/`data:`/other schemes are never followed; no cookies or site storage are kept or sent | "no scripts run…"; "requests carry Darwood's name and no cookies" |
+| Bounded | 6 MB per response, 8 MB session output, 45 s per fetch, 8 redirects, 24 pictures per page, 20,000 links, 60,000 text runs | "a page over the fetcher's 6 MB limit is refused"; "a redirect loop stops after 8" |
+
 ### Lumen and local apps (ADR-0015)
 | Control | How | Evidence |
 |---|---|---|
@@ -192,6 +202,8 @@ Every row is checked by `make test` (check names in quotes) or at every boot (bo
 | Known-answer tests | SHA-512 (FIPS 180-4) and HMAC-SHA-512 (RFC 4231 #1, #2) at every boot | `crypto` stage |
 
 ## Known gaps (honest list)
+
+- **Darwood shows what a page says, in NOVA's own layout**: no scripts and almost no CSS, so a page can't hide content from the owner with tricks Darwood doesn't run, but it can still mislead with words and pictures (phishing). The address bar is always NOVA's, and "https" appears only for verified connections. Names that resolve to private addresses are refused only after resolution, in `netdrv`; IPv6 is not supported yet, so there is no IPv6 path around the check.
 
 - **App secrets are stored unencrypted** on the NOVA store (as is everything on it until store encryption): someone with the disk can read an app's API key. The prompt is drawn by NOVA before the program runs, but once a program runs it can draw a look-alike prompt in its own terminal; the real one never appears after the program has started.
 

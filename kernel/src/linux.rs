@@ -86,7 +86,22 @@ pub struct Linux {
     wake_at: u64,
     yield_at: u64,
     kick: bool,
+    /// A session without a terminal (ADR-0028, Darwood's fetcher): it runs in turns like a
+    /// terminal session, reads `stdin` as its standard input, and its standard output is
+    /// kept as raw bytes (the run's result) instead of lines.
+    session: bool,
+    stdin: Vec<u8>,
+    stdin_pos: usize,
+    /// Raw standard output of a session, and whether it outgrew `SESSION_OUTPUT_MAX`.
+    pub raw_out: Vec<u8>,
+    pub raw_overflow: bool,
+    /// Connections may reach only public addresses (the network service checks the address
+    /// a name resolves to).
+    public_only: bool,
 }
+
+/// The most a session may write to its standard output.
+pub const SESSION_OUTPUT_MAX: usize = 8 << 20;
 
 #[derive(Clone, Copy, Default)]
 struct SigAction {
@@ -475,6 +490,7 @@ pub enum Later {
         host: String,
         port: u16,
         nonblock: bool,
+        public: bool,
     },
     Send {
         conn: net::Conn,
@@ -628,6 +644,12 @@ impl Linux {
             wake_at: 0,
             yield_at: 0,
             kick: false,
+            session: false,
+            stdin: Vec::new(),
+            stdin_pos: 0,
+            raw_out: Vec::new(),
+            raw_overflow: false,
+            public_only: false,
         }
     }
     /// The network hosts from the manifest: `net = "api.anthropic.com:443 10.0.2.2:8080"`.
@@ -852,6 +874,14 @@ pub fn initial_stack_with(
 fn out(p: &mut Proc, bytes: &[u8]) {
     let lines = {
         let l = p.linux.as_mut().unwrap();
+        if l.session {
+            if l.raw_out.len() + bytes.len() > SESSION_OUTPUT_MAX {
+                l.raw_overflow = true;
+            } else {
+                l.raw_out.extend_from_slice(bytes);
+            }
+            return;
+        }
         l.partial.extend_from_slice(bytes);
         let mut lines = Vec::new();
         while let Some(i) = l.partial.iter().position(|&c| c == b'\n') {
@@ -893,6 +923,23 @@ impl Linux {
     pub fn terminal(&self) -> bool {
         self.tty.is_some()
     }
+    /// Runs in turns (a terminal window or a session).
+    fn turns(&self) -> bool {
+        self.tty.is_some() || self.session
+    }
+    /// Make this a session (ADR-0028): `stdin` is its standard input, its output is raw.
+    pub fn make_session(&mut self, stdin: &[u8]) {
+        self.session = true;
+        self.stdin = stdin.to_vec();
+    }
+    /// A per-run network grant (`net = "web"` in the manifest, ADR-0028): exactly one
+    /// host and port, decided by the system for this run. `public_only`: connections may
+    /// reach only public addresses.
+    pub fn grant_web(&mut self, host: &str, port: u16, public_only: bool) {
+        self.net.clear();
+        self.set_net(&alloc::format!("{}:{}", host, port));
+        self.public_only = public_only;
+    }
 }
 
 /// The program runs in a terminal window: its standard input, output and error are the
@@ -908,7 +955,7 @@ pub fn attach_terminal(l: &mut Linux, cols: u16, rows: u16, pgrp: u32) {
 
 /// Start a turn: returns whether the program was parked (resume by picking a thread).
 pub fn begin_turn(p: &mut Proc) -> bool {
-    let Some(l) = p.linux.as_mut().filter(|l| l.tty.is_some()) else {
+    let Some(l) = p.linux.as_mut().filter(|l| l.turns()) else {
         return false;
     };
     l.yield_at = if TURNS_OFF.load(Ordering::Relaxed) {
@@ -1410,7 +1457,7 @@ pub fn switch(p: &mut Proc, out: Option<Ctx>) -> Next {
         }
     }
     let now = time::now_us();
-    if l.tty.is_some() && l.yield_at != 0 && now >= l.yield_at {
+    if l.turns() && l.yield_at != 0 && now >= l.yield_at {
         return Next::Park(Some(now)); // the turn is over: the desktop runs, then this again
     }
     // A thread with a signal it doesn't block stops waiting: its call returns EINTR (or,
@@ -1518,7 +1565,7 @@ pub fn switch(p: &mut Proc, out: Option<Ctx>) -> Next {
             u64::MAX
         };
         let mut at = first_wake(l).unwrap_or(u64::MAX).min(slice);
-        if l.tty.is_some() && l.yield_at != 0 {
+        if l.turns() && l.yield_at != 0 {
             at = at.min(l.yield_at); // a terminal session gives the CPU back after its turn
         }
         p.fx.0.copy_from_slice(&t.fx.0);
@@ -1557,7 +1604,7 @@ pub fn switch(p: &mut Proc, out: Option<Ctx>) -> Next {
     if waits_on_net(l) {
         first = Some(first.unwrap_or(u64::MAX).min(now + SLICE_US)); // look at the network again soon
     }
-    if l.tty.is_some() {
+    if l.turns() {
         // Waiting (for keys, the screen, a timer or another thread) never holds the desktop up,
         // and isn't a deadlock: ^C can still interrupt it.
         return Next::Park(first);
@@ -2989,8 +3036,9 @@ pub fn run_later(ns: &str, l: &Later) -> Outcome {
             host,
             port,
             nonblock,
+            public,
         } => {
-            let c = match net::open(host, *port) {
+            let c = match net::open_with(host, *port, *public) {
                 Ok(c) => c,
                 Err(_) => {
                     return Outcome::Connected {
@@ -4895,7 +4943,14 @@ fn read_fd(p: &mut Proc, space: Space, fd: u64, buf: u64, len: u64) -> Result<i6
         .ok_or(EBADF)?;
     let n = len.min(1 << 20) as usize;
     match file.kind {
-        Kind::Null | Kind::Stdin => Ok(0),
+        Kind::Null => Ok(0),
+        Kind::Stdin => {
+            let rest = &l.stdin[l.stdin_pos.min(l.stdin.len())..];
+            let k = rest.len().min(n);
+            copy_to_user(space, buf, &rest[..k])?;
+            l.stdin_pos += k;
+            Ok(k as i64)
+        }
         Kind::Stdout => Err(EBADF),
         Kind::Tty => {
             let nb = file.nonblock;
@@ -6644,11 +6699,13 @@ fn syscall_inner(p: &mut Proc, space: Space, f: &SyscallFrame) -> Result<i64, i6
                 sock_of(l, a)?.error = EPERM_;
                 return Err(EPERM_); // not on the program's list: blocked, as by a firewall
             };
+            let public = l.public_only;
             l.later = Some(Later::Connect {
                 fd: a,
                 host,
                 port,
                 nonblock,
+                public,
             });
             Err(LATER)
         }

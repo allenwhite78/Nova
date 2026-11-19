@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Darwood test site</title>
+<style>.hide-me { display: none }</style></head>
+<body>
+<header><nav><a href="/">Home</a> · <a href="about.html">About</a> · <a href="/go">Redirect</a></nav></header>
+<h1>Welcome to the Darwood test site</h1>
+<p>This page is served by the test host. It has <strong>bold</strong>, <em>italic</em> and <code>code</code> text,
+a <a href="about.html">link to another page</a>, a picture, a list and a form.</p>
+<p class="hide-me">SECRET-HIDDEN-TEXT</p>
+<script>document.title = "SCRIPT RAN"; </script>
+<noscript><p>Scripts are off in Darwood.</p></noscript>
+<h2>A picture</h2>
+<p><img src="nova.png" alt="NOVA logo" width="96" height="96"></p>
+<h2>A list</h2>
+<ol><li>First item</li><li>Second item with <a href="/chunked">a chunked page</a></li><li>Third item</li></ol>
+<h2>A form</h2>
+<form action="/echo" method="get">
+<p>Name: <input type="text" name="name" placeholder="Your name"> <input type="checkbox" name="tea" checked> Tea
+<select name="size"><option value="s">Small</option><option value="l" selected>Large</option></select>
+<input type="hidden" name="from" value="darwood">
+<button type="submit">Send</button></p>
+</form>
+<form action="/echo" method="post"><p><input type="text" name="note" value="posted"> <input type="submit" value="Post it"></p></form>
+<table><tr><th>Engine</th><th>Fetcher</th></tr><tr><td>darwood-engine</td><td>darwood-net</td></tr></table>
+<pre>preformatted
+  text</pre>
+<blockquote>A quotation.</blockquote>
+<p>Unicode: café, naïve, €5, “quotes”, ✓.</p>
+</body></html>

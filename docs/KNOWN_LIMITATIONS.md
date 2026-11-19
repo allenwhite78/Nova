@@ -2,6 +2,12 @@
 
 An honest list of what NOVA does **not** do yet. Security gaps are detailed in [SECURITY.md](SECURITY.md#known-gaps-honest-list).
 
+## Darwood, the web browser (ADR-0028)
+- No JavaScript, no cookies or site storage (so no sign-ins), no downloads, no video or audio; frames are shown as links.
+- Almost no CSS: pages are shown in NOVA's reading layout (headings, paragraphs, lists, tables as rows, pictures, forms). No colours, columns or positioning from the page; pictures always sit on lines of their own; no SVG.
+- One fetch at a time, HTTP/1.1 without keep-alive or a cache; IPv4 only; 6 MB per page, 24 pictures per page (up to 1 MB each).
+- Characters the fonts lack (CJK, emoji) show as boxes. No find-in-page, no text selection, no mouse-wheel scrolling (keys and the scroll bar).
+
 ## Installing (ADR-0027)
 - One installed build, no versions or rollback yet (step 7). No UEFI boot entry is written (a disk of its own boots through the fallback path); UEFI only.
 - A NOVA started from its disk can't install again (it carries no installer image); the image holds the standard cells, not Claude Code.
@@ -22,7 +28,7 @@ An honest list of what NOVA does **not** do yet. Security gaps are detailed in [
 - Only virtio network cards (QEMU, cloud VMs); no Intel/Realtek/Wi-Fi drivers yet. IPv4 only; one card.
 - Network settings (ADR-0026): DHCP or one static address, router and name server, typed in NOVA's Terminal (`network static …`); no settings panel with fields yet, one name server.
 - Only Linux apps use the network, and only to the hosts and ports their manifest names (`net = "host:port ..."`). Native and WebAssembly apps have no network API yet.
-- No TLS anywhere yet (it will run inside the apps that need it); `net-fetch` is plain HTTP/1.0.
+- TLS runs inside the Linux apps that need it (OpenSSL in the runtime cell; Darwood's fetcher, Claude Code); the kernel's `net-fetch` is plain HTTP/1.0 for tests.
 - Connections don't survive a restart of the network service (they report "lost").
 
 ## Platform

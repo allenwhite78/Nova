@@ -1,0 +1,43 @@
+DARWOOD	1
+URL	https://example.test/dir/index.html
+P
+T	-	0	Unclosed
+T	b	0	 bold
+T	bi	0	 both
+T	i	0	 italic
+T	-	0	 plain
+P
+T	-	0	Second paragraph
+P
+T	-	0	inside div
+LI	1	•
+T	-	0	a
+LI	2	•
+T	-	0	nested
+LI	1	•
+T	-	0	b
+ROW
+T	-	0	x
+T	-	0	 | 
+T	-	0	y
+ROW
+T	-	0	z
+LINK	1	https://example.test/dir/one.html
+P
+T	-	1	one
+LINK	2	https://example.test/dir/two.html
+T	-	2	 two
+H	3
+T	-	0	Heading
+LINK	3	https://example.test/dir/index.html
+T	-	3	 with link
+P
+T	-	0	[inline data] [no source]
+LINK	4	https://example.test/dir/frame.html
+T	-	4	[embedded page]
+P
+T	-	0	after script
+FORM	1	GET	https://example.test/dir/index.html
+P
+IN	1	text	q		0	20	
+IN	1	submit			0	20	Go

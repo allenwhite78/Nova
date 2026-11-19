@@ -34,6 +34,7 @@ const MB_NEXT_POLL: u64 = 104;
 const MB_IRQS: u64 = 112;
 const MB_PREFIX: u64 = 120;
 const MB_MODE: u64 = 124;
+const MB_REFUSED: u64 = 128;
 
 // Connection states (the service's MB_STATE): 0 looking up the name, 1 connecting, then:
 pub const ST_OPEN: u32 = 2;
@@ -386,7 +387,13 @@ fn live(c: Conn) -> Result<u32, String> {
 /// Open a TCP connection to `host` (a name or dotted address) and `port`. It completes in
 /// the background: watch `state`.
 pub fn open(host: &str, port: u16) -> Result<Conn, String> {
-    let mb = request(2, 0, port as u32, host.as_bytes())?;
+    open_with(host, port, false)
+}
+
+/// `open`, and with `public_only` the network service refuses any address that isn't
+/// public, checked after the name is resolved (ADR-0028).
+pub fn open_with(host: &str, port: u16, public_only: bool) -> Result<Conn, String> {
+    let mb = request(2, public_only as u32, port as u32, host.as_bytes())?;
     if let Some(e) = status_error(rd(mb, MB_STATUS)) {
         return Err(e);
     }
@@ -598,6 +605,8 @@ pub struct Info {
     pub sent: u64,
     pub received: u64,
     pub restarts: u32,
+    /// Connections refused as not public (since the service started).
+    pub refused_private: u32,
     pub crashes: Vec<String>,
     pub stopped: Option<String>,
 }
@@ -634,6 +643,7 @@ pub fn info() -> Option<Info> {
         sent: s.sent,
         received: s.received,
         restarts: s.restarts,
+        refused_private: if live { rd(s.mb, MB_REFUSED) } else { 0 },
         crashes: s.crashes.clone(),
         stopped: s.dead.clone(),
     })

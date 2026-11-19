@@ -52,6 +52,11 @@ bench = false
 name = "fview"
 path = "src/bin/fview/main.rs"
 test = false
+
+[[bin]]
+name = "darwood-engine"
+path = "src/bin/darwood/main.rs"
+test = false
 bench = false
 
 [[bin]]

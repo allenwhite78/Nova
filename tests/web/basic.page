@@ -1,0 +1,65 @@
+DARWOOD	1
+URL	https://example.test/dir/index.html
+TITLE	Darwood & friends
+H	1
+T	-	0	Hello,
+T	i	0	 web
+P
+T	-	0	A paragraph with
+LINK	1	https://example.test/about.html
+T	-	1	 a link
+T	-	0	,
+T	b	0	 bold
+T	-	0	 and
+T	c	0	 code
+T	-	0	. Second line here — café ☺ €.
+LI	1	•
+T	-	0	One
+LI	1	•
+T	-	0	Two
+LINK	2	https://example.test/dir/two.html
+T	-	2	 2
+LI	1	•
+T	-	0	Three
+LI	2	3.
+T	-	0	three
+LI	2	4.
+T	-	0	four
+PRE
+T	-	0	  pre
+BR
+T	-	0	    formatted <x>
+BR
+QUOTE
+T	-	0	Quoted text
+ROW
+T	b	0	Name
+T	b	0	 | 
+T	b	0	Value
+ROW
+T	-	0	a
+T	-	0	 | 
+T	-	0	1
+IMG	https://example.test/dir/pic.png	A picture	64	32	0
+LINK	3	https://example.org/
+IMG	https://cdn.example.org/logo.png	Logo	0	0	3
+FORM	1	GET	https://example.test/search
+P
+IN	1	text	q		0	20	Search
+IN	1	hidden	lang	en	0	20	
+IN	1	checkbox	safe	on	1	20	
+IN	1	select	n	20	0	0	twenty
+OPT	10	10
+OPT	20	twenty
+IN	1	textarea	t	hi there	0	40	
+IN	1	submit			0	0	Go
+P
+T	-	0	Scripts are off
+P
+T	-	0	js link
+T	-	0	 mail
+HR
+P
+T	-	0	End
+BR
+T	-	0	of page

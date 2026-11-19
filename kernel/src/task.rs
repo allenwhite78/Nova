@@ -246,6 +246,12 @@ pub fn program_elf(name: &str) -> Option<&'static [u8]> {
 /// The window title and capabilities an app's signed manifest grants (None if not an app).
 /// The environment variable a Linux cell's signed manifest asks the owner to provide
 /// (`secret = "NAME"`, ADR-0025): an uppercase name that the system itself never sets.
+/// A cell's `net` manifest field.
+fn manifest_net(name: &str) -> Option<String> {
+    let m = cells::read(&alloc::format!("{}/manifest.toml", name))?;
+    manifest_field_max(&String::from_utf8_lossy(m), "net", 512).map(|v| String::from(v.trim()))
+}
+
 pub fn manifest_secret(name: &str) -> Option<String> {
     let m = cells::read(&alloc::format!("{}/manifest.toml", name))?;
     let v = manifest_field_max(&String::from_utf8_lossy(m), "secret", 64)?;
@@ -2228,7 +2234,19 @@ fn refused(name: &str, arg: u64, why: &'static str) -> Outcome {
 
 /// Load the app in cell `name` into a new process (not yet started).
 fn create(name: &str, arg: u64, persistent: bool) -> Result<u32, &'static str> {
-    create_with(name, arg, persistent, None, None, None)
+    create_with(name, arg, persistent, None, None, &Extra::default())
+}
+
+/// What a Linux run may get beyond its manifest.
+#[derive(Default)]
+pub struct Extra<'a> {
+    /// The owner's secret (ADR-0025).
+    pub secret: Option<&'a str>,
+    /// Run as a session (ADR-0028): in turns, this is its standard input, and its standard
+    /// output is the result.
+    pub session: Option<&'a [u8]>,
+    /// The per-run network grant for a `net = "web"` cell: host, port, public only.
+    pub web: Option<(&'a str, u16, bool)>,
 }
 
 /// `term`: run in a terminal window of (columns, rows) (Linux programs only).
@@ -2238,8 +2256,12 @@ fn create_with(
     persistent: bool,
     input: Option<&[u8]>,
     term: Option<(u16, u16)>,
-    secret: Option<&str>,
+    extra: &Extra,
 ) -> Result<u32, &'static str> {
+    let secret = extra.secret;
+    if extra.web.is_some() && manifest_net(name).as_deref() != Some("web") {
+        return Err("this app has no per-run network grant (net = \"web\")");
+    }
     if PROCS.lock().len() >= MAX_PROCESSES {
         return Err("too many running apps");
     }
@@ -2511,7 +2533,16 @@ fn create_with(
             if let Some(list) = cells::read(&alloc::format!("{}/manifest.toml", name))
                 .and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "net", 512))
             {
-                l.set_net(&list);
+                if list.trim() != "web" {
+                    l.set_net(&list);
+                }
+            }
+            // `net = "web"`: only the host this run was granted (ADR-0028).
+            if let Some((host, port, public)) = extra.web {
+                l.grant_web(host, port, public);
+            }
+            if let Some(input) = extra.session {
+                l.make_session(input);
             }
             if let Some(grant) = cells::read(&alloc::format!("{}/manifest.toml", name))
                 .and_then(|m| manifest_field_max(&String::from_utf8_lossy(m), "repo", 128))
@@ -2794,7 +2825,7 @@ pub fn start_driver(
         crate::devices::release(grant);
         return Err(String::from("a driver can't start another driver"));
     }
-    let pid = match create_with(name, 0, true, Some(input), None, None) {
+    let pid = match create_with(name, 0, true, Some(input), None, &Extra::default()) {
         Ok(p) => p,
         Err(e) => {
             crate::devices::release(grant);
@@ -2960,6 +2991,10 @@ fn finish(pid: u32, result: u64) -> State {
         }
     };
     drop(st);
+    if p.linux.as_ref().is_some_and(|l| l.raw_overflow) {
+        p.exit_message
+            .get_or_insert_with(|| String::from("output too large"));
+    }
     let out = Outcome {
         app: p.name.clone(),
         arg: 0,
@@ -2975,7 +3010,11 @@ fn finish(pid: u32, result: u64) -> State {
         kind: if p.wasm { "wasm" } else { "native" },
         heap_bytes: p.heap_used,
         code_bytes: p.code_bytes,
-        emitted: p.emitted,
+        // A session's result is its raw standard output (ADR-0028).
+        emitted: match p.linux.as_mut() {
+            Some(l) if !l.raw_out.is_empty() => core::mem::take(&mut l.raw_out),
+            _ => p.emitted,
+        },
     };
     match &out.ending {
         Ending::Exited(c) => match &out.message {
@@ -3024,7 +3063,7 @@ pub fn run_with_input(name: &str, arg: u64, input: &[u8]) -> Outcome {
     if RUNNING.load(Ordering::Relaxed) {
         return refused(name, arg, "another task is running");
     }
-    let pid = match create_with(name, arg, false, Some(input), None, None) {
+    let pid = match create_with(name, arg, false, Some(input), None, &Extra::default()) {
         Ok(p) => p,
         Err(e) => return refused(name, arg, e),
     };
@@ -3043,7 +3082,7 @@ pub fn run_with_volume(name: &str, input: &[u8], grant: crate::storage::Grant) -
     if RUNNING.load(Ordering::Relaxed) {
         return refused(name, 0, "another task is running");
     }
-    let pid = match create_with(name, grant.bytes(), false, Some(input), None, None) {
+    let pid = match create_with(name, grant.bytes(), false, Some(input), None, &Extra::default()) {
         Ok(p) => p,
         Err(e) => return refused(name, 0, e),
     };
@@ -3065,7 +3104,7 @@ pub fn run_with_device(name: &str, input: &[u8], grant: crate::devices::DeviceGr
         crate::devices::release(grant);
         return refused(name, 0, "another task is running");
     }
-    let pid = match create_with(name, 0, false, Some(input), None, None) {
+    let pid = match create_with(name, 0, false, Some(input), None, &Extra::default()) {
         Ok(p) => p,
         Err(e) => {
             crate::devices::release(grant);
@@ -3263,7 +3302,41 @@ pub fn spawn_terminal(
         false,
         None,
         Some((cols.clamp(2, 400), rows.clamp(2, 200))),
-        secret,
+        &Extra {
+            secret,
+            ..Extra::default()
+        },
+    )
+    .map_err(|e| refused(name, 0, e))?;
+    Ok((pid, activate(pid, None)))
+}
+
+/// Start a Linux program as a session (ADR-0028): it runs in turns like a terminal program,
+/// reads `stdin`, and its raw standard output is the result (`Outcome::emitted`). `web`:
+/// the one host and port a `net = "web"` cell may reach this run, and whether only public
+/// addresses. Drive it with `term_turn` until it ends.
+pub fn spawn_session(
+    name: &str,
+    stdin: &[u8],
+    web: Option<(&str, u16, bool)>,
+) -> Result<(u32, State), Outcome> {
+    if RUNNING.load(Ordering::Relaxed) {
+        return Err(refused(name, 0, "another task is running"));
+    }
+    if stdin.len() > 1 << 20 {
+        return Err(refused(name, 0, "input too large"));
+    }
+    let pid = create_with(
+        name,
+        0,
+        false,
+        None,
+        None,
+        &Extra {
+            session: Some(stdin),
+            web,
+            ..Extra::default()
+        },
     )
     .map_err(|e| refused(name, 0, e))?;
     Ok((pid, activate(pid, None)))

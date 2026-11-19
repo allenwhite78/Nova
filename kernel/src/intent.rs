@@ -40,6 +40,8 @@ pub enum Act {
     /// Open an app by name (apps written on this machine).
     Open(String),
     Command(String),
+    /// Open a web address in Darwood (ADR-0028).
+    Browse(String),
     Theme(bool), // true = dark
     Space(u8),
     Focus(u32),
@@ -92,6 +94,7 @@ impl Act {
             Act::Launch(a) => format!("launch {}", a),
             Act::Open(a) => format!("launch {}", a),
             Act::Command(c) => format!("terminal {}", c),
+            Act::Browse(u) => format!("browse {}", u),
             Act::Theme(d) => String::from(if *d { "theme dark" } else { "theme light" }),
             Act::Space(s) => format!("space {}", s + 1),
             Act::Focus(id) => format!("focus {}", id),
@@ -796,6 +799,9 @@ pub fn resolve(query: &str, cx: &Ctx) -> Vec<Item> {
         }
     }
     facts(&q, cx, &mut out);
+    if let Some(u) = web_address(raw.trim()) {
+        out.push(item(Kind::Action, format!("Open {} in Darwood", u), String::from("web browser · sandboxed, no scripts"), Act::Browse(u), 995));
+    }
     if has_word(&q, &["help"]) || q == "?" {
         out.push(item(
             Kind::Answer,
@@ -983,6 +989,25 @@ pub fn resolve(query: &str, cx: &Ctx) -> Vec<Item> {
 }
 
 /// Known-answer and hostile-input tests (boot and `selftest`).
+/// Does the bar's text look like a web address? (`example.com`, `https://…`; not `1.5`,
+/// not a sentence, not `javascript:`.)
+fn web_address(t: &str) -> Option<String> {
+    if t.is_empty() || t.len() > 300 || t.contains(char::is_whitespace) {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    let explicit = lower.starts_with("http://") || lower.starts_with("https://");
+    if !explicit {
+        let host = lower.split(['/', '?', ':']).next().unwrap_or("");
+        let tld = host.rsplit('.').next().unwrap_or("");
+        let named = host.contains('.') && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
+        if !named && crate::weburl::dotted(host).is_none() {
+            return None;
+        }
+    }
+    crate::weburl::from_typed(t).ok().map(|u| u.to_string())
+}
+
 pub fn self_test() -> Result<usize, &'static str> {
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
     let cases: &[(&str, f64)] = &[
@@ -1042,5 +1067,15 @@ pub fn self_test() -> Result<usize, &'static str> {
     if fuzzy("calc", "calculator").is_none() || fuzzy("zzz", "calculator").is_some() || fuzzy("ntes", "notes").is_none() {
         return Err("intent: fuzzy matching");
     }
-    Ok(cases.len() + 9 + 4 + 3 + 3)
+    if web_address("example.com").as_deref() != Some("https://example.com/")
+        || web_address("http://10.0.2.2:8080/x").as_deref() != Some("http://10.0.2.2:8080/x")
+        || web_address("1.5").is_some()
+        || web_address("2.5*3").is_some()
+        || web_address("open notes").is_some()
+        || web_address("javascript:alert(1)").is_some()
+        || web_address("file:///etc/passwd").is_some()
+    {
+        return Err("intent: web addresses");
+    }
+    Ok(cases.len() + 9 + 4 + 3 + 3 + 7)
 }

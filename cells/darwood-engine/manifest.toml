@@ -1,0 +1,9 @@
+# Darwood's page engine (ADR-0028): reads a web server's response (HTTP, gzip, HTML, a CSS
+# subset) and hands back a page for Darwood to draw. Web content is hostile, so this runs
+# with one capability: hand back the result. No network, no files, no scripts.
+name = "darwood-engine"
+title = "Darwood: page engine"
+version = "0.1.0"
+kind = "tool"
+entry = "app.elf"
+capabilities = ["emit"]

@@ -24,7 +24,7 @@ else
 CARGO_FLAGS := --locked --config .cargo/vendored.toml
 endif
 
-.PHONY: all kernel apps iso keys cells run run-headless test fonts clean wasm wasmcheck fscheck fmtcheck vtcheck claude-code
+.PHONY: webcheck all kernel apps iso keys cells run run-headless test fonts clean wasm wasmcheck fscheck fmtcheck vtcheck claude-code
 
 all: iso
 
@@ -84,6 +84,12 @@ FMTCHECK := tools/fmtcheck/target/release/fmtcheck
 fmtcheck: $(FMTCHECK)
 $(FMTCHECK): $(wildcard apps/src/bin/fview/*.rs) tools/fmtcheck/src/main.rs tools/fscheck/src/sha256.rs
 	cd tools/fmtcheck && cargo build -q --release --locked
+
+# Darwood's page engine on the host (ADR-0028): golden pages and fuzzing.
+WEBCHECK := tools/webcheck/target/release/webcheck
+webcheck: $(WEBCHECK)
+$(WEBCHECK): $(wildcard apps/src/bin/darwood/*.rs) apps/src/bin/fview/inflate.rs kernel/src/weburl.rs tools/webcheck/src/main.rs
+	cd tools/webcheck && cargo build -q --release --locked
 
 # Lumen apps (lumen-apps/*.lm) are compiled at build time by the same compiler NOVA runs;
 # the manifest's capabilities come from the source's `needs` line.
@@ -226,6 +232,7 @@ linux-apps:
 	gcc -O2 -s -o linux-apps/prebuilt/lxnet-glibc linux-apps/lxnet.c
 	cp linux-apps/prebuilt/lxnet-glibc linux-apps/prebuilt/lxnet-limits
 	gcc -O2 -s -o linux-apps/prebuilt/lxtls linux-apps/lxtls.c -lssl -lcrypto
+	gcc -O2 -s -o linux-apps/prebuilt/darwood-net linux-apps/darwoodnet.c -lssl -lcrypto
 	strip -o linux-apps/prebuilt/node $$(readlink -f $$(which node))
 	cp linux-apps/prebuilt/lxtls linux-apps/prebuilt/lxtls-untrusted
 	cp linux-apps/prebuilt/lxtls linux-apps/prebuilt/lxtls-wrongname

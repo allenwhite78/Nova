@@ -1,0 +1,14 @@
+# Darwood's fetcher for tests (ADR-0028): the same signed program as `darwood-net`, trusting
+# only the throw-away test CA (tests/tls). Darwood uses it only when the machine's
+# configuration says so (fw_cfg opt/nova/darwood=test), which only whoever starts the
+# machine can set.
+name = "darwood-net-test"
+title = "Darwood: fetcher (test CA)"
+version = "0.1.0"
+abi = "linux"
+entry = "app.elf"
+program = "darwood-net"
+capabilities = []
+net = "web"
+args = "/cell/test-ca.pem"
+cpu_ms = 20000

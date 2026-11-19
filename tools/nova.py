@@ -100,7 +100,7 @@ def pid() -> int | None:
 def boot(window: bool = False, memory: int = 512, timeout: float = 120.0, provision: bool = True,
          disks: list | None = None, iommu: bool = True, quarantine: bool = True, replay: bool = True, usbgate: bool = True, pku: bool = True,
          netpolicy: bool = True, big: bool = False, repoverify: bool = True, termturn: bool = True, claude: bool = False, lxtrace: bool = False,
-         cdrom: bool = True) -> dict:
+         cdrom: bool = True, darwood: str = "") -> dict:
     """Start NOVA in QEMU and wait until the kernel reports ready.
 
     A fresh 256-bit agent key is generated for every boot and passed to NOVA via
@@ -170,6 +170,11 @@ def boot(window: bool = False, memory: int = 512, timeout: float = 120.0, provis
     if not termturn:
         # Negative control: a terminal session keeps the CPU until it waits (ADR-0024).
         cmd += ["-fw_cfg", "name=opt/nova/termturn,string=off"]
+    if darwood:
+        # Darwood (ADR-0028) for tests: "test" = the fetcher that trusts only the test CA;
+        # "public=a.b.c.d" = pages from that address count as public; "nopublic" = the
+        # public-only check off (negative control).
+        cmd += ["-fw_cfg", f"name=opt/nova/darwood,string={darwood}"]
     if lxtrace:
         # Diagnosis: a Linux program's logged system calls go to the log when it ends.
         cmd += ["-fw_cfg", "name=opt/nova/lxtrace,string=on"]
@@ -1522,6 +1527,266 @@ def _netconfig(check):
             stop()
 
 
+def _web_servers():
+    """The Darwood test site (tests/web/site) on HTTP 18770 and HTTPS 18771 (the test CA's
+    certificate for 10.0.2.2), plus pages that redirect, loop, stream in chunks, compress,
+    echo forms and are too large. Returns (servers, requests seen)."""
+    import gzip, html as _html, http.server, ssl, threading, urllib.parse
+    site = ROOT / "tests" / "web" / "site"
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, body, ctype="text/html; charset=utf-8", extra=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            for k, v in extra:
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def page(self, title, items):
+            li = "".join(f"<li>{_html.escape(k)}={_html.escape(v)}</li>" for k, v in items)
+            return f"<html><head><title>{title}</title></head><body><h1>{title}</h1><ul>{li}</ul></body></html>".encode()
+
+        def do_GET(self):
+            seen.append(("GET", self.path, self.headers.get("User-Agent", ""), self.headers.get("Cookie")))
+            u = urllib.parse.urlsplit(self.path)
+            if u.path == "/go":
+                return self.send(302, b"", extra=[("Location", "/about.html")])
+            if u.path == "/loop":
+                return self.send(302, b"", extra=[("Location", "/loop")])
+            if u.path == "/to-private":
+                return self.send(302, b"", extra=[("Location", "http://10.0.2.2:18770/about.html")])
+            if u.path == "/echo":
+                return self.send(200, self.page("Echo", urllib.parse.parse_qsl(u.query, keep_blank_values=True)))
+            if u.path == "/chunked":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for part in [b"<html><head><title>Chunked</title></head><body>", b"<p>Sent in ", b"three chunks.</p></body></html>"]:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                self.wfile.write(b"0\r\n\r\n")
+                return
+            if u.path == "/gzip":
+                return self.send(200, gzip.compress((site / "index.html").read_bytes()), extra=[("Content-Encoding", "gzip")])
+            if u.path == "/big":
+                return self.send(200, b"<p>" + b"x" * (7 << 20))
+            if u.path == "/text":
+                return self.send(200, b"plain text\nline two\n", "text/plain")
+            if u.path == "/notfound":
+                return self.send(404, b"<html><head><title>Missing</title></head><body><h1>Not here</h1></body></html>")
+            p = (site / (u.path.lstrip("/") or "index.html")).resolve()
+            if site in p.parents and p.is_file():
+                ct = {".html": "text/html; charset=utf-8", ".png": "image/png"}.get(p.suffix, "application/octet-stream")
+                return self.send(200, p.read_bytes(), ct)
+            return self.send(404, b"<h1>404</h1>")
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("latin-1")
+            seen.append(("POST", self.path, body, self.headers.get("Content-Type")))
+            return self.send(200, self.page("Posted", urllib.parse.parse_qsl(body, keep_blank_values=True)))
+
+    http.server.ThreadingHTTPServer.allow_reuse_address = True
+    plain = http.server.ThreadingHTTPServer(("127.0.0.1", 18770), H)
+    tls = http.server.ThreadingHTTPServer(("127.0.0.1", 18771), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(ROOT / "tests" / "tls" / "server.pem", ROOT / "tests" / "tls" / "server.key")
+    tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
+    for srv in (plain, tls):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return (plain, tls), seen
+
+
+def _browser(w: int) -> str:
+    return next((x["content"] for x in agent("windows")["windows"] if x["id"] == w), "")
+
+
+def _browse_wait(w: int, timeout: float = 60, settle: bool = True) -> str:
+    """The Darwood window's description once it has finished loading (pictures included)."""
+    end = time.time() + timeout
+    shown = _browser(w)
+    while time.time() < end:
+        shown = _browser(w)
+        head = shown.split("\n", 1)[0]
+        if " · loading · " not in head and not (settle and "loading]" in shown):
+            return shown
+        time.sleep(0.3)
+    return shown
+
+
+def _darwood(check):
+    """ADR-0028: Darwood, the web browser. Fetching in a sandboxed Linux cell (one host per
+    fetch, public addresses only unless asked), reading in a sandboxed engine cell (only
+    emit), NOVA's own window. Checked against a host web server over HTTP and HTTPS."""
+    import mkdisk
+    # The engine on the host: known pages give exactly the stored pages; corrupted pages
+    # never crash it.
+    subprocess.run(["make", "-s", "webcheck"], cwd=ROOT, check=True)
+    WEBCHECK = ROOT / "tools/webcheck/target/release/webcheck"
+    golden = sorted((ROOT / "tests" / "web").glob("*.html"))
+    same = [g.name for g in golden if subprocess.run([str(WEBCHECK), str(g), "https://example.test/dir/index.html"], capture_output=True).stdout == g.with_suffix(".page").read_bytes()]
+    check("Darwood's engine on the host: every test page gives exactly its stored page (tests/web)", len(same) == len(golden) and golden, f"{len(same)}/{len(golden)}")
+    ref = [subprocess.run([sys.executable, str(ROOT / "tools" / "webref.py"), str(g), str(g.with_suffix(".page"))], capture_output=True, text=True).stdout for g in golden]
+    check("and the words on each page are exactly those an independent HTML parser finds (tools/webref.py, Python's html.parser)",
+          all(r.startswith("IDENTICAL") for r in ref), "; ".join(r.strip() for r in ref))
+    fuzz = [subprocess.run([str(WEBCHECK), "--fuzz", str(g), "3000"], capture_output=True, text=True) for g in golden + [ROOT / "tests" / "web" / "site" / "index.html"]]
+    check("fuzzing the engine (HTTP, gzip, chunks, HTML, CSS): 0 panics", all(f.returncode == 0 and " 0 panics" in f.stdout for f in fuzz),
+          "; ".join(f.stdout.strip().split(": ", 1)[-1] for f in fuzz))
+    manifests = {c: (ROOT / "cells" / c / "manifest.toml").read_text() for c in ("darwood-net", "darwood-engine")}
+    check("the engine cell may only hand back its result; the fetcher has no capabilities and no fixed hosts",
+          'capabilities = ["emit"]' in manifests["darwood-engine"] and "net" not in manifests["darwood-engine"].split("capabilities")[1]
+          and "capabilities = []" in manifests["darwood-net"] and 'net = "web"' in manifests["darwood-net"])
+
+    (servers, seen) = _web_servers()
+    disk = str(RUN / "darwood-store.img")
+    try:
+        mkdisk.blank(disk)
+        boot(disks=[disk], darwood="test")
+        plan = agent("disk-plan disk0 64")
+        agent(f"disk-create disk0 {plan['fingerprint']} 64")
+        stage = next((x for x in agent("trace")["stages"] if x["stage"] == "web"), {})
+        check("boot: the page-format parser's self-test (known pages, hostile lines, address tricks) passes",
+              "checks passed" in stage.get("detail", "") and "FAILED" not in stage.get("detail", ""), stage.get("detail", ""))
+
+        w = agent("launch darwood")["window"]
+        start = _browser(w)
+        check("Darwood opens on its own start page", "(start page)" in start and "How Darwood keeps you safe" in start)
+        t0 = time.time()
+        agent(f"browse {w} https://10.0.2.2:18771/")
+        page = _browse_wait(w)
+        took = time.time() - t0
+        check("an HTTPS page (TLS verified by the sandboxed fetcher) is shown: title, headings, links, list, table, form",
+              'title "Darwood test site"' in page and "# Welcome to the Darwood test site" in page and "link to another page[link 4]" in page
+              and "2. Second item" in page and "darwood-engine | darwood-net" in page and "[field 0 Text name=" in page,
+              f"{took:.1f} s (TCG)")
+        check("its picture is fetched, read by the engine and decoded by the file viewer: shown 96x96", "[picture 0 \"NOVA logo\" shown 96x96]" in page)
+        check("no scripts run (the page's script would retitle it), <noscript> is shown, and CSS-hidden text stays hidden",
+              "SCRIPT RAN" not in page and "Scripts are off in Darwood." in page and "SECRET-HIDDEN-TEXT" not in page)
+        ua = [x for x in seen if x[0] == "GET"]
+        check("requests carry Darwood's name and no cookies", ua and all(x[2].startswith("Darwood/") and x[3] is None for x in ua), ua[0][2] if ua else "")
+        shot = screenshot(BUILD / "darwood.png")
+        check("the window draws the page (screenshot)", shot.exists() and shot.stat().st_size > 20000, str(shot.relative_to(ROOT)))
+
+        agent(f"press {w} 1004")  # "link to another page"
+        about = _browse_wait(w)
+        check("following a link opens the next page; its picture on the same local host is shown",
+              'title "About the test site"' in about and "shown 96x96" in about)
+        agent(f"press {w} 1")
+        back = _browse_wait(w)
+        check("Back returns to the previous page", 'title "Darwood test site"' in back)
+        agent(f"press {w} 1003")  # /go redirects to /about.html
+        red = _browse_wait(w)
+        check("a redirect is followed", "https://10.0.2.2:18771/about.html" in red.split("\n", 1)[0])
+        agent(f"browse {w} https://10.0.2.2:18771/loop")
+        loop = _browse_wait(w)
+        check("a redirect loop stops after 8", "Too many redirects" in loop)
+        for path, want, what in (("/chunked", "Sent in three chunks.", "chunked transfer coding"), ("/gzip", "Welcome to the Darwood test site", "gzip content coding"),
+                                 ("/text", "plain text / line two", "plain text"), ("/notfound", "404 Not Found", "a 404 page (shown, with its status)")):
+            agent(f"browse {w} https://10.0.2.2:18771{path}")
+            got = _browse_wait(w)
+            check(f"{what}", want in got, got.split("\n", 1)[0][-90:])
+        agent(f"browse {w} https://10.0.2.2:18771/big")
+        big = _browse_wait(w, timeout=120)
+        check("a page over the fetcher's 6 MB limit is refused", "page too large" in big)
+
+        # Forms: type into a field, submit with GET; then a POST.
+        agent(f"browse {w} https://10.0.2.2:18771/")
+        _browse_wait(w)
+        agent(f"press {w} 22000")
+        agent(f"type {w} Ada Lovelace\\n")
+        echo = _browse_wait(w)
+        check("a form is filled in and sent (GET): text, checkbox, list, hidden field",
+              'title "Echo"' in echo and "name=Ada Lovelace" in echo and "tea=on" in echo and "size=l" in echo and "from=darwood" in echo)
+        agent(f"press {w} 1")
+        _browse_wait(w)
+        agent(f"press {w} 22006")
+        posted = _browse_wait(w)
+        post = [x for x in seen if x[0] == "POST"]
+        check("a form is sent with POST (url-encoded body)", 'title "Posted"' in posted and post and post[-1][2] == "note=posted" and post[-1][3] == "application/x-www-form-urlencoded")
+
+        # Bookmarks and history are kept on the store.
+        agent(f"browse {w} https://10.0.2.2:18771/about.html")
+        _browse_wait(w)
+        agent(f"press {w} 5")
+        time.sleep(2)
+        agent(f"close {w}")
+        time.sleep(1)
+
+        # The intent bar: a typed address opens Darwood.
+        r = agent("do https://10.0.2.2:18771/about.html")
+        wins = [x for x in agent("windows")["windows"] if x["app"] == "darwood"]
+        got = _browse_wait(wins[-1]["id"]) if wins else ""
+        check("typing a web address in the intent bar opens it in Darwood", 'title "About the test site"' in got, str(r)[:80])
+
+        # The fetcher's limits, asked directly.
+        n0 = agent("net")["refused_private"]
+        r = agent("web-fetch http://10.0.2.2:18770/", timeout=120)
+        check("public-only: the network service refuses a private address after resolving it", not r["ok"] and r["private"] and agent("net")["refused_private"] == n0 + 1, r.get("error", ""))
+        r = agent("web-fetch http://10.0.2.2:18770/ local grant=10.0.2.2:18771", timeout=120)
+        check("the per-run grant holds: a fetcher granted one port can't reach another", not r["ok"] and "not granted" in r["error"], r.get("error", ""))
+        r = agent("web-fetch https://10.0.2.2:18771/ local cell=darwood-net", timeout=120)
+        check("the release fetcher trusts public roots only: the test CA's certificate is refused", not r["ok"] and "certificate refused" in r["error"], r.get("error", ""))
+        r = agent("web-fetch https://10.0.2.2:18771/ local", timeout=120)
+        check("and the test fetcher accepts it (control)", r["ok"] and r["parsed"] is True, f"{r.get('bytes')} bytes in {r.get('ms')} ms")
+        try:
+            r = agent("web-fetch http://10.0.2.2:18770/ local cell=lxtls", timeout=60)
+            r = r.get("error", "granted")
+        except NovaError as e:
+            r = str(e)
+        check("a cell without `net = \"web\"` can't be given a per-run grant", "no per-run network grant" in r, r[:90])
+        stop()
+
+        # A public page that points at private addresses (the attack), simulated: pages from
+        # 10.0.2.2 count as public, so what they reference is fetched public-only.
+        seen.clear()
+        boot(disks=[disk], darwood="test public=10.0.2.2")
+        w = agent("launch darwood")["window"]
+        start = _browse_wait(w)
+        check("bookmarks and history are kept on the store across a restart", "About the test site[link 1]" in start and "Recently visited" in start)
+        agent(f"browse {w} http://10.0.2.2:18770/about.html")
+        att = _browse_wait(w)
+        hits = [x for x in seen if x[1] == "/private.png"]
+        check("ATTACK: a public page's picture on a private address is blocked; the private server is never contacted",
+              "public page" in att.split("\n", 1)[0] and "not shown: blocked" in att and not hits, att.split("\n")[2][:100] if att.count("\n") > 2 else att[:100])
+        agent(f"browse {w} http://10.0.2.2:18770/index.html")
+        _browse_wait(w)
+        agent(f"press {w} 1002")  # About: a link from a public page to a private address
+        blocked = _browse_wait(w)
+        check("ATTACK: a link from a public page to a private address is blocked, with an owner override",
+              "Blocked: a private address" in blocked and "button 7: Open anyway" in blocked)
+        agent(f"press {w} 7")
+        opened = _browse_wait(w, settle=False)
+        check("the owner's \"Open anyway\" opens it", 'title "About the test site"' in opened)
+        agent(f"browse {w} http://10.0.2.2:18770/to-private")
+        red = _browse_wait(w)
+        check("ATTACK: a public page's redirect to a private address is blocked", "Blocked: a private address" in red)
+        stop()
+
+        seen.clear()
+        boot(disks=[disk], darwood="test public=10.0.2.2 nopublic", netpolicy=False)
+        w = agent("launch darwood")["window"]
+        agent(f"browse {w} http://10.0.2.2:18770/about.html")
+        att = _browse_wait(w)
+        hits = [x for x in seen if x[1] == "/private.png"]
+        check("negative control: with the public-only check off, the same picture is fetched from the private server", "shown 96x96" in att and hits)
+        r = agent("web-fetch http://10.0.2.2:18770/ local grant=10.0.2.2:18771", timeout=120)
+        check("negative control: with the allow-list off, the fetcher reaches the port it wasn't granted", r["ok"], r.get("error", f"{r.get('bytes')} bytes"))
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+        stop()
+
+
 def _claude(check):
     """ADR-0025: the real Claude Code in a cell, against the fake API (tools/fakeapi.py), with
     the key typed into NOVA's own prompt. Runs only where `make claude-code` downloaded it."""
@@ -2840,6 +3105,8 @@ def test() -> dict:
     _terminal(check)
     _repo(check)
     _node(check)
+    section("Darwood, the web browser (ADR-0028)")
+    _darwood(check)
     section("Claude Code in a cell (ADR-0025)")
     _claude(check)
     section("USB: plug in and it works; a new keyboard proves a person is there")

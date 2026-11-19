@@ -172,6 +172,8 @@ const COMMAND_TABLE: &[(&str, u8, &str)] = &[
     ("launch <app> [arg]", CONTROL, "open an app in a window (user-space apps get the optional argument)"),
     ("close <window-id>", CONTROL, "close a window"),
     ("press <window-id> <button-id>", CONTROL, "press a button in an app window by its id"),
+    ("browse <window-id> <address>", CONTROL, "open a web address in a Darwood window (as if the owner typed it)"),
+    ("web-fetch <address> [local] [grant=host:port] [cell=name]", DEBUG, "fetch with Darwood's sandboxed fetcher and page engine, and return the page format (tests: the per-run grant, public-only connections)"),
     ("type <window-id> <text>", CONTROL, "type text into a window"),
     ("term-send <window-id> <bytes>", CONTROL, "send bytes to a terminal window as keys (\\r \\n \\t \\e \\xNN \\\\ escapes): control keys, arrows, raw input"),
     ("ps", OBSERVE, "running user-space processes"),
@@ -667,6 +669,48 @@ fn execute(cmd: &str, arg: &str) -> Result<String, String> {
             let w: u32 = w.parse().map_err(|_| String::from("usage: press <window-id> <button-id>"))?;
             let b: u16 = b.parse().map_err(|_| String::from("usage: press <window-id> <button-id>"))?;
             if ui::press(w, b) { Ok("{\"pressed\":true}".into()) } else { Err(format!("window {} has no button {}", w, b)) }
+        }
+        "browse" => {
+            let (w, url) = split(arg);
+            let w: u32 = w.parse().map_err(|_| String::from("usage: browse <window-id> <address>"))?;
+            if ui::navigate(w, url.trim()) { Ok("{\"browsing\":true}".into()) } else { Err(format!("window {} is not a browser", w)) }
+        }
+        "web-fetch" => {
+            let mut it = arg.split_whitespace();
+            let url = crate::weburl::from_typed(it.next().unwrap_or("")).map_err(String::from)?;
+            let mut public_only = true;
+            let mut grant: Option<(String, u16)> = None;
+            let mut cell: Option<String> = None;
+            for o in it {
+                if o == "local" {
+                    public_only = false;
+                } else if let Some(g) = o.strip_prefix("grant=") {
+                    let (h, p) = g.rsplit_once(':').ok_or_else(|| String::from("grant=host:port"))?;
+                    grant = Some((String::from(h), p.parse().map_err(|_| String::from("bad port"))?));
+                } else if let Some(c) = o.strip_prefix("cell=") {
+                    cell = Some(String::from(c));
+                } else {
+                    return Err(format!("unknown option {}", o));
+                }
+            }
+            let t0 = time::now_us();
+            let req = crate::web::Request { url: url.clone(), post: None, public_only };
+            let raw = crate::web::fetch_debug(&req, grant.as_ref().map(|(h, p)| (h.as_str(), *p)), cell.as_deref());
+            let ms = (time::now_us() - t0) / 1000;
+            match raw {
+                Err(e) => Ok(format!("{{\"ok\":false,\"error\":{},\"private\":{},\"ms\":{}}}", q(&e.text()), e == crate::web::FetchError::Private, ms)),
+                Ok(raw) => {
+                    let page = crate::web::engine("page", &url, &raw);
+                    let parsed = page.as_ref().map_err(|e| e.clone()).and_then(|p| crate::web::parse(p).map(|_| ()).map_err(String::from));
+                    Ok(format!(
+                        "{{\"ok\":true,\"bytes\":{},\"ms\":{},\"page\":{},\"parsed\":{}}}",
+                        raw.len(),
+                        ms,
+                        q(&page.map(|p| String::from_utf8_lossy(&p).into_owned()).unwrap_or_else(|e| format!("ERR {}", e))),
+                        match parsed { Ok(()) => String::from("true"), Err(e) => q(&e) }
+                    ))
+                }
+            }
         }
         "term-send" => {
             let (w, text) = split(arg);
@@ -1252,7 +1296,7 @@ fn execute(cmd: &str, arg: &str) -> Result<String, String> {
                 let ip = |a: [u8; 4]| format!("\"{}.{}.{}.{}\"", a[0], a[1], a[2], a[3]);
                 let crashes: Vec<String> = i.crashes.iter().map(|c| q(c)).collect();
                 Ok(format!(
-                    "{{\"mode\":{},\"prefix\":{},\"saved\":{},\"device\":{},\"service\":\"netdrv\",\"pid\":{},\"mac\":{},\"address\":{},\"router\":{},\"name_server\":{},\"frames_in\":{},\"frames_out\":{},\"interrupts\":{},\"irq\":{},\"connections_opened\":{},\"bytes_sent\":{},\"bytes_received\":{},\"restarts\":{},\"crashes\":[{}],\"stopped\":{}}}",
+                    "{{\"mode\":{},\"prefix\":{},\"saved\":{},\"device\":{},\"service\":\"netdrv\",\"pid\":{},\"mac\":{},\"address\":{},\"router\":{},\"name_server\":{},\"frames_in\":{},\"frames_out\":{},\"interrupts\":{},\"irq\":{},\"connections_opened\":{},\"bytes_sent\":{},\"bytes_received\":{},\"refused_private\":{},\"restarts\":{},\"crashes\":[{}],\"stopped\":{}}}",
                     q(i.mode),
                     i.prefix,
                     q(&crate::devices::net::settings()),
@@ -1269,6 +1313,7 @@ fn execute(cmd: &str, arg: &str) -> Result<String, String> {
                     i.opened,
                     i.sent,
                     i.received,
+                    i.refused_private,
                     i.restarts,
                     crashes.join(","),
                     i.stopped.as_deref().map(q).unwrap_or_else(|| String::from("null"))

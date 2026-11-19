@@ -37,6 +37,8 @@ mod tty;
 mod ui;
 mod ui_proto;
 mod view;
+mod web;
+mod weburl;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -319,6 +321,8 @@ extern "C" fn kmain_hardened() -> ! {
     let t_net = time::now_us();
     let net_summary = devices::net::start();
     stage!("network", "{} · {} ms", net_summary, (time::now_us() - t_net) / 1000);
+    let web_summary = web::init();
+    stage!("web", "Darwood (ADR-0028): fetcher {} · {}", web::fetcher(), web_summary);
     if storage::available() {
         let t_apps = time::now_us();
         let n = task::restore_local_apps();
